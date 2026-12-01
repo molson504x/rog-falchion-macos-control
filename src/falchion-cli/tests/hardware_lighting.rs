@@ -18,6 +18,10 @@ fn lighting_effects_on_hardware() {
         .map(|spec| parse_baseline(&spec).expect("valid FALCHION_BASELINE"));
     let filter = std::env::var("FALCHION_CASES").ok();
     let cases = filter_cases(lighting_cases(), filter.as_deref());
+    if cases.is_empty() {
+        eprintln!("FALCHION_CASES selects no lighting cases; skipping");
+        return;
+    }
     let stdin = std::io::stdin();
     let mut tester = StdioTester::new(stdin.lock(), std::io::stderr());
     let outcomes = run_cases(&HidProvider, &mut tester, &cases, baseline).expect("test run");

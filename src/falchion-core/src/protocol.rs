@@ -9,7 +9,10 @@ use std::fmt;
 
 use crate::color::Rgb;
 use crate::error::{Error, Result};
+use crate::keymap::LedId;
 use crate::lighting::{ColorMode, Effect, LightingSettings, Thickness};
+use crate::power::{LowBatteryThreshold, PowerSaving, SleepTimeout};
+use crate::touchbar::TouchBarDisplay;
 
 /// Size of every report, excluding the HID report-ID byte.
 pub const REPORT_LEN: usize = 64;
@@ -19,6 +22,12 @@ pub const HEADER_LEN: usize = 2;
 pub const MAX_ARGS: usize = REPORT_LEN - HEADER_LEN;
 /// Reply the keyboard sends instead of an echo when it rejects a command.
 pub const REJECTED: [u8; 2] = [0xFF, 0xAA];
+/// Most keys one `C0 81` report can colour.
+pub const MAX_DIRECT_KEYS: usize = 15;
+/// Effect code of per-key direct mode.
+pub const DIRECT_EFFECT_CODE: u8 = 0x0F;
+/// Number of onboard profiles; profile 6 is the editable default profile.
+pub const PROFILE_COUNT: u8 = 6;
 
 /// A report as raw bytes.
 pub type RawReport = [u8; REPORT_LEN];
@@ -32,11 +41,36 @@ pub enum Command {
     SetEffect,
     /// `50 55`: save current settings to the active onboard profile.
     Save,
+    /// `51 00`: select the active onboard profile (1-6).
+    SelectProfile,
+    /// `12 01`: battery state and the power settings.
+    PowerInfo,
+    /// `51 38`: sleep timeout.
+    SetSleepTimeout,
+    /// `51 39`: power-saving mode.
+    SetPowerSaving,
+    /// `51 3A`: low-battery threshold.
+    SetLowBattery,
+    /// `51 0A`: touch bar display mode.
+    TouchBarDisplay,
+    /// `C0 81`: colour up to 15 keys directly; answered with `C0 82`.
+    DirectColor,
 }
 
 impl Command {
     /// Every command.
-    pub const ALL: [Command; 3] = [Command::DeviceInfo, Command::SetEffect, Command::Save];
+    pub const ALL: [Command; 10] = [
+        Command::DeviceInfo,
+        Command::SetEffect,
+        Command::Save,
+        Command::SelectProfile,
+        Command::PowerInfo,
+        Command::SetSleepTimeout,
+        Command::SetPowerSaving,
+        Command::SetLowBattery,
+        Command::TouchBarDisplay,
+        Command::DirectColor,
+    ];
 
     /// Command and sub-command bytes.
     pub const fn bytes(self) -> [u8; 2] {
@@ -44,6 +78,22 @@ impl Command {
             Command::DeviceInfo => [0x12, 0x00],
             Command::SetEffect => [0x51, 0x2C],
             Command::Save => [0x50, 0x55],
+            Command::SelectProfile => [0x51, 0x00],
+            Command::PowerInfo => [0x12, 0x01],
+            Command::SetSleepTimeout => [0x51, 0x38],
+            Command::SetPowerSaving => [0x51, 0x39],
+            Command::SetLowBattery => [0x51, 0x3A],
+            Command::TouchBarDisplay => [0x51, 0x0A],
+            Command::DirectColor => [0xC0, 0x81],
+        }
+    }
+
+    /// The first two bytes of the keyboard's reply: an echo of
+    /// [`bytes`](Self::bytes), except `C0 81`, which is answered `C0 82`.
+    pub const fn reply_bytes(self) -> [u8; 2] {
+        match self {
+            Command::DirectColor => [0xC0, 0x82],
+            other => other.bytes(),
         }
     }
 
@@ -94,6 +144,63 @@ impl Report {
     /// Request to save to the active profile (`50 55`).
     pub fn save() -> Self {
         Self::bare(Command::Save)
+    }
+
+    /// Request to select onboard profile `n` (`51 00 00 00 n`). Fails unless
+    /// `n` is 1-6, so nothing invalid can be sent (0 would only query).
+    pub fn select_profile(n: u8) -> Result<Self> {
+        if !(1..=PROFILE_COUNT).contains(&n) {
+            return Err(Error::InvalidProfile(n));
+        }
+        Self::new(Command::SelectProfile, &[0, 0, n])
+    }
+
+    /// Request for battery state and power settings (`12 01`).
+    pub fn power_info() -> Self {
+        Self::bare(Command::PowerInfo)
+    }
+
+    /// Request to set the sleep timeout (`51 38 00 00 v`).
+    pub fn set_sleep_timeout(timeout: SleepTimeout) -> Self {
+        Self::new(Command::SetSleepTimeout, &[0, 0, timeout.code()]).expect("short")
+    }
+
+    /// Request to set the power-saving mode (`51 39 00 00 v`).
+    pub fn set_power_saving(mode: PowerSaving) -> Self {
+        Self::new(Command::SetPowerSaving, &[0, 0, mode.code()]).expect("short")
+    }
+
+    /// Request to set the low-battery threshold (`51 3A 00 00 v`).
+    pub fn set_low_battery(threshold: LowBatteryThreshold) -> Self {
+        Self::new(Command::SetLowBattery, &[0, 0, threshold.code()]).expect("short")
+    }
+
+    /// Request to set the touch bar display mode (`51 0A 00 00 v`).
+    pub fn set_touch_bar_display(mode: TouchBarDisplay) -> Self {
+        Self::new(Command::TouchBarDisplay, &[0, 0, mode.value()]).expect("short")
+    }
+
+    /// Request to enter per-key direct mode (`51 2C 0F`, full brightness).
+    /// Send it before [`direct_colors`](Self::direct_colors).
+    pub fn direct_effect() -> Self {
+        let args = [DIRECT_EFFECT_CODE, 0, 0, 0x64, 0, 0, 0x02];
+        Self::new(Command::SetEffect, &args).expect("short")
+    }
+
+    /// Request to colour 1-15 keys (`C0 81 n 00` then `id R G B` each).
+    pub fn direct_colors(keys: &[(LedId, Rgb)]) -> Result<Self> {
+        if keys.is_empty() || keys.len() > MAX_DIRECT_KEYS {
+            return Err(Error::InvalidSettings(format!(
+                "a direct colour report holds 1-{MAX_DIRECT_KEYS} keys, got {}",
+                keys.len()
+            )));
+        }
+        let mut args = vec![keys.len() as u8, 0];
+        for (id, color) in keys {
+            args.push(id.value());
+            args.extend(color.to_bytes());
+        }
+        Self::new(Command::DirectColor, &args)
     }
 
     /// Request to apply `settings` (`51 2C`). Fails if they are invalid.
@@ -180,7 +287,10 @@ impl Report {
 
     /// Whether this reply acknowledges `request` by echoing its command.
     pub fn acknowledges(&self, request: &Report) -> bool {
-        self.command_bytes() == request.command_bytes()
+        let expected = request
+            .command()
+            .map_or(request.command_bytes(), Command::reply_bytes);
+        self.command_bytes() == expected
     }
 }
 
@@ -265,6 +375,117 @@ mod tests {
             max: MAX_ARGS,
         };
         assert_eq!(err, expected);
+    }
+
+    #[test]
+    fn select_profile_encodes_one_to_six() {
+        for n in 1..=PROFILE_COUNT {
+            let raw = Report::select_profile(n).unwrap().encode();
+            assert_eq!(&raw[..5], &[0x51, 0x00, 0, 0, n]);
+            assert!(raw[5..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn select_profile_rejects_out_of_range() {
+        for n in [0, PROFILE_COUNT + 1, 255] {
+            assert_eq!(Report::select_profile(n), Err(Error::InvalidProfile(n)));
+        }
+    }
+
+    #[test]
+    fn select_profile_is_distinct_from_set_effect() {
+        let select = Report::select_profile(1).unwrap();
+        assert_eq!(select.command(), Some(Command::SelectProfile));
+        let effect = Report::set_effect(&LightingSettings::default()).unwrap();
+        assert!(!select.acknowledges(&effect));
+    }
+
+    #[test]
+    fn power_reports_encode_exact_bytes() {
+        let head = |r: Report| r.encode()[..5].to_vec();
+        let set = Report::set_sleep_timeout;
+        assert_eq!(head(set(SleepTimeout::Minutes10)), [0x51, 0x38, 0, 0, 4]);
+        assert_eq!(head(set(SleepTimeout::Never)), [0x51, 0x38, 0, 0, 0xFF]);
+        let dim = Report::set_power_saving(PowerSaving::Dim);
+        assert_eq!(head(dim), [0x51, 0x39, 0, 0, 2]);
+        let fifty = LowBatteryThreshold::new(50).unwrap();
+        assert_eq!(head(Report::set_low_battery(fifty)), [0x51, 0x3A, 0, 0, 5]);
+        let info = Report::power_info().encode();
+        assert_eq!(&info[..2], &[0x12, 0x01]);
+        assert!(info[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn power_commands_are_distinct() {
+        let sleep = Report::set_sleep_timeout(SleepTimeout::Never);
+        let saving = Report::set_power_saving(PowerSaving::Off);
+        assert_eq!(sleep.command(), Some(Command::SetSleepTimeout));
+        assert!(!sleep.acknowledges(&saving));
+        assert!(!Report::power_info().acknowledges(&Report::device_info()));
+    }
+
+    #[test]
+    fn touch_bar_display_encodes_exact_bytes() {
+        let head = |m| Report::set_touch_bar_display(m).encode()[..5].to_vec();
+        assert_eq!(head(TouchBarDisplay::BatteryGauge), [0x51, 0x0A, 0, 0, 1]);
+        assert_eq!(head(TouchBarDisplay::FollowLighting), [0x51, 0x0A, 0, 0, 0]);
+        let r = Report::set_touch_bar_display(TouchBarDisplay::FollowLighting);
+        assert_eq!(r.command(), Some(Command::TouchBarDisplay));
+        assert_eq!(
+            Command::from_bytes([0x51, 0x0A]),
+            Some(Command::TouchBarDisplay)
+        );
+        assert!(!r.acknowledges(&Report::set_low_battery(LowBatteryThreshold::NEVER)));
+    }
+
+    #[test]
+    fn direct_effect_matches_protocol_doc() {
+        let r = Report::direct_effect();
+        assert_eq!(r.bytes()[..9], [0x51, 0x2C, 0x0F, 0, 0, 0x64, 0, 0, 0x02]);
+        assert!(r.bytes()[9..].iter().all(|&b| b == 0));
+    }
+
+    fn key_color(name: &str, color: Rgb) -> (LedId, Rgb) {
+        (crate::keymap::Key::parse(name).unwrap().id, color)
+    }
+
+    #[test]
+    fn direct_colors_layout_for_one_and_fifteen_keys() {
+        let one = Report::direct_colors(&[key_color("w", Rgb::new(1, 2, 3))]).unwrap();
+        assert_eq!(one.bytes()[..8], [0xC0, 0x81, 1, 0, 17, 1, 2, 3]);
+        assert_eq!(one.bytes()[8], 0);
+        let keys: Vec<_> = crate::keymap::KEYS[..15]
+            .iter()
+            .map(|k| (k.id, Rgb::RED))
+            .collect();
+        let full = Report::direct_colors(&keys).unwrap();
+        assert_eq!(full.bytes()[..4], [0xC0, 0x81, 15, 0]);
+        assert_eq!(full.bytes()[4 + 14 * 4..4 + 15 * 4], [112, 255, 0, 0]);
+    }
+
+    #[test]
+    fn direct_colors_rejects_zero_and_sixteen_keys() {
+        assert!(Report::direct_colors(&[]).is_err());
+        let keys: Vec<_> = crate::keymap::KEYS[..16]
+            .iter()
+            .map(|k| (k.id, Rgb::RED))
+            .collect();
+        let err = Report::direct_colors(&keys).unwrap_err();
+        assert!(matches!(err, Error::InvalidSettings(_)));
+    }
+
+    #[test]
+    fn direct_color_is_answered_with_c0_82_not_an_echo() {
+        let request = Report::direct_colors(&[key_color("w", Rgb::RED)]).unwrap();
+        let mut ack = [0u8; REPORT_LEN];
+        ack[..3].copy_from_slice(&[0xC0, 0x82, 1]);
+        assert!(Report::from_raw(ack).acknowledges(&request));
+        assert!(!request.acknowledges(&request), "an echo is not an ack");
+        assert!(!Report::direct_effect().acknowledges(&request));
+        assert!(Report::direct_effect().acknowledges(&Report::direct_effect()));
+        assert_eq!(Command::DirectColor.reply_bytes(), [0xC0, 0x82]);
+        assert_eq!(Command::Save.reply_bytes(), Command::Save.bytes());
     }
 
     #[test]

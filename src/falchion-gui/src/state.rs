@@ -2,12 +2,20 @@
 //! [`crate::worker`]. Every edit the lighting controls make goes through a
 //! method here so it stays valid and testable.
 
+use std::time::{Duration, Instant};
+
 use falchion_core::{
-    Brightness, ColorMode, DeviceInfo, DeviceStatus, Direction, Effect, LightingSettings, Result,
-    Rgb, Speed, Thickness,
+    Brightness, ColorMap, ColorMode, DeviceInfo, DeviceStatus, Direction, Effect, LedId,
+    LightingSettings, LowBatteryThreshold, PowerSaving, PowerSettings, PowerStatus, Result, Rgb,
+    SleepTimeout, Speed, Thickness, TouchBarDisplay, PROFILE_COUNT,
 };
 
+use falchion_core::protocol::DIRECT_EFFECT_CODE;
+
 use crate::worker::{Request, Response};
+
+/// How often to check for hotkey profile switches while idle.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Message shown in the status area.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -38,11 +46,47 @@ pub struct AppState {
     pub live_preview: bool,
     /// Edits not yet sent to the keyboard.
     pub pending: bool,
+    /// Battery state and settings from the last power read.
+    pub power: Option<PowerStatus>,
+    /// Power settings being edited.
+    pub power_draft: PowerSettings,
+    /// Why the last power read or apply failed.
+    pub power_error: Option<String>,
+    /// Touch bar mode last sent. The keyboard cannot report it, so this is
+    /// only what this app sent (the default is the battery gauge).
+    pub touch_bar: TouchBarDisplay,
+    /// Per-key colours being painted. Not stored on the keyboard.
+    pub key_map: ColorMap,
+    /// Colour used by painting and Fill.
+    pub paint_color: Rgb,
+    /// Painted changes not yet sent to the keyboard.
+    pub keys_dirty: bool,
+    /// Send every painted change straight away.
+    pub keys_auto_apply: bool,
+    /// Path used by the Load and Save buttons.
+    pub keys_path: String,
+    /// The keyboard was found in per-key mode: re-send `key_map` once idle.
+    keys_reapply: bool,
+    /// A power read should be requested once the worker is idle.
+    power_wanted: bool,
     /// Whether the effect selection was loaded from the keyboard.
     synced: bool,
+    /// A background profile poll has not been answered yet.
+    polling: bool,
+    /// When the last poll was requested.
+    last_poll: Option<Instant>,
 }
 
 impl AppState {
+    /// A fresh state with the painter's defaults (red paint, default file name).
+    pub fn new() -> Self {
+        Self {
+            paint_color: Rgb::RED,
+            keys_path: "falchion-keys.txt".into(),
+            ..Self::default()
+        }
+    }
+
     /// Records whether the worker accepted a request.
     pub fn on_sent(&mut self, accepted: bool) {
         if accepted {
@@ -56,8 +100,47 @@ impl AppState {
 
     /// Applies a worker response.
     pub fn on_response(&mut self, response: Response) {
+        if let Response::Polled(result) = response {
+            // Background poll: it never touched `busy` and stays quiet on errors.
+            self.polling = false;
+            if let Ok(status) = result {
+                self.profile_seen(status, false);
+            }
+            return;
+        }
         self.busy = false;
         match response {
+            Response::Polled(_) => unreachable!("handled above"),
+            Response::KeysApplied { count, result } => match result {
+                Ok(()) => {
+                    let msg =
+                        format!("{count} key colors applied (the keyboard does not store them).");
+                    self.status = Status::Info(msg);
+                }
+                Err(err) => {
+                    self.keys_dirty = true;
+                    // Retrying every frame would hammer a keyboard that is asleep.
+                    let note = if std::mem::take(&mut self.keys_auto_apply) {
+                        " Auto-apply turned off."
+                    } else {
+                        ""
+                    };
+                    self.status = Status::Error(format!("Key colors failed: {err}.{note}"));
+                }
+            },
+            Response::TouchBarSet { mode, result } => match result {
+                Ok(()) => {
+                    self.touch_bar = mode;
+                    self.status = Status::Info(format!("Touch bar: {mode}."));
+                }
+                Err(err) => self.status = Status::Error(format!("Touch bar failed: {err}")),
+            },
+            Response::Power(result) => self.power_loaded(result, false),
+            Response::PowerApplied(result) => self.power_loaded(result, true),
+            Response::ProfileSelected { result } => match result {
+                Ok(status) => self.profile_seen(status, true),
+                Err(err) => self.status = Status::Error(err.to_string()),
+            },
             Response::Devices { devices, status } => self.devices_loaded(devices, status),
             Response::Applied { result, save } => self.applied(result, save),
         }
@@ -92,11 +175,236 @@ impl AppState {
         };
         // Show the keyboard's current effect once, unless the user started editing.
         let awake = self.keyboard.as_ref().filter(|k| k.firmware.is_some());
+        self.power_wanted = awake.is_some();
+        // Per-key colours vanish on a power cycle: put ours back once.
+        let in_direct_mode = awake.is_some_and(|k| k.effect_code == DIRECT_EFFECT_CODE);
+        self.keys_reapply = in_direct_mode && !self.key_map.is_empty();
         let effect = awake.and_then(DeviceStatus::effect);
         if let Some(effect) = effect.filter(|_| !self.synced && !self.pending) {
             self.settings = self.settings.with_effect(effect);
             self.synced = true;
         }
+    }
+
+    /// Takes a status read after selecting a profile or polling. When the
+    /// profile changed (or `selected`), resyncs the effect, because the
+    /// keyboard loaded that profile's lighting and dropped unsaved edits.
+    fn profile_seen(&mut self, status: DeviceStatus, selected: bool) {
+        if status.firmware.is_none() {
+            return; // Asleep or no keyboard behind the dongle: profile is meaningless.
+        }
+        let previous = self.keyboard.as_ref().map(|k| k.profile);
+        let changed = previous != Some(status.profile);
+        let effect = status.effect();
+        self.keyboard = Some(status.clone());
+        if !(changed || selected) {
+            return;
+        }
+        if let Some(effect) = effect {
+            self.settings = self.settings.with_effect(effect);
+            self.pending = false;
+        }
+        self.status = Status::Info(format!("Profile {} active", status.profile));
+    }
+
+    fn power_loaded(&mut self, result: Result<PowerStatus>, applied: bool) {
+        match result {
+            Ok(status) => {
+                if applied || !self.power_dirty() {
+                    self.power_draft = status.settings;
+                }
+                self.power = Some(status);
+                self.power_error = None;
+                if applied {
+                    self.status = Status::Info("Power settings applied.".into());
+                }
+            }
+            Err(err) => {
+                self.power_error = Some(err.to_string());
+                if applied {
+                    self.status = Status::Error(format!("Power settings failed: {err}"));
+                }
+            }
+        }
+    }
+
+    /// Whether the draft differs from what the keyboard last reported.
+    pub fn power_dirty(&self) -> bool {
+        self.power
+            .as_ref()
+            .is_some_and(|p| p.settings != self.power_draft)
+    }
+
+    /// A request to read power state: only once, after a refresh found an
+    /// awake keyboard, and never while another request is in flight.
+    pub fn take_power_request(&mut self) -> Option<Request> {
+        if self.power_wanted && !self.busy && !self.devices.is_empty() {
+            self.power_wanted = false;
+            Some(Request::ReadPower)
+        } else {
+            None
+        }
+    }
+
+    /// A request to apply the draft. `None` while busy, without a power
+    /// reading, or when the draft already matches the keyboard.
+    pub fn apply_power_request(&self) -> Option<Request> {
+        (!self.busy && self.power_dirty()).then_some(Request::ApplyPower(self.power_draft))
+    }
+
+    /// Edits the sleep timeout draft.
+    pub fn set_power_sleep(&mut self, sleep: SleepTimeout) {
+        self.power_draft.sleep = sleep;
+    }
+
+    /// A request to set the touch bar mode. `None` while busy or without a
+    /// keyboard. Re-sending the current mode is allowed, because the shown
+    /// mode is only the last one sent and may be stale.
+    pub fn set_touch_bar_request(&self, mode: TouchBarDisplay) -> Option<Request> {
+        (!self.busy && !self.devices.is_empty()).then_some(Request::SetTouchBar(mode))
+    }
+
+    /// Colours a key with [`Self::paint_color`].
+    pub fn paint_key(&mut self, id: LedId) {
+        if self.key_map.get(id) != Some(self.paint_color) {
+            self.key_map.set(id, self.paint_color);
+            self.keys_dirty = true;
+        }
+    }
+
+    /// Removes a key's colour (it goes dark when applied).
+    pub fn erase_key(&mut self, id: LedId) {
+        if self.key_map.clear(id) {
+            self.keys_dirty = true;
+        }
+    }
+
+    /// Colours every key with [`Self::paint_color`].
+    pub fn fill_keys(&mut self) {
+        self.key_map.fill(self.paint_color);
+        self.keys_dirty = true;
+    }
+
+    /// Removes every key colour.
+    pub fn clear_keys(&mut self) {
+        if !self.key_map.is_empty() {
+            self.key_map.clear_all();
+            self.keys_dirty = true;
+        }
+    }
+
+    /// The painted map as colour-map file text.
+    pub fn export_keys(&self) -> String {
+        self.key_map.to_text()
+    }
+
+    /// Replaces the map from colour-map file text. A malformed file is
+    /// reported and leaves the current map untouched.
+    pub fn import_keys(&mut self, text: &str) {
+        match ColorMap::from_text(text) {
+            Ok(map) => {
+                self.status = Status::Info(format!("Loaded {} key colors.", map.len()));
+                self.key_map = map;
+                self.keys_dirty = true;
+            }
+            Err(err) => self.status = Status::Error(err.to_string()),
+        }
+    }
+
+    /// Loads [`Self::keys_path`].
+    pub fn load_keys_file(&mut self) {
+        match std::fs::read_to_string(&self.keys_path) {
+            Ok(text) => self.import_keys(&text),
+            Err(err) => {
+                let msg = format!("Could not read {}: {err}", self.keys_path);
+                self.status = Status::Error(msg);
+            }
+        }
+    }
+
+    /// Saves the map to [`Self::keys_path`].
+    pub fn save_keys_file(&mut self) {
+        self.status = match std::fs::write(&self.keys_path, self.export_keys()) {
+            Ok(()) => Status::Info(format!(
+                "Saved {} key colors to {}.",
+                self.key_map.len(),
+                self.keys_path
+            )),
+            Err(err) => Status::Error(format!("Could not write {}: {err}", self.keys_path)),
+        };
+    }
+
+    /// A request to send the painted map. `None` while busy or without a keyboard.
+    pub fn apply_keys_request(&mut self) -> Option<Request> {
+        if self.busy || self.devices.is_empty() {
+            return None;
+        }
+        self.keys_dirty = false;
+        Some(Request::ApplyKeys(self.key_map.clone()))
+    }
+
+    /// A request to re-send the map after a refresh found the keyboard in
+    /// per-key mode, or with auto-apply on for unsent paint.
+    pub fn take_keys_request(&mut self) -> Option<Request> {
+        let wanted = self.keys_reapply || (self.keys_auto_apply && self.keys_dirty);
+        if !wanted {
+            return None;
+        }
+        let request = self.apply_keys_request()?;
+        self.keys_reapply = false;
+        Some(request)
+    }
+
+    /// Edits the power-saving draft.
+    pub fn set_power_saving(&mut self, saving: PowerSaving) {
+        self.power_draft.saving = saving;
+    }
+
+    /// Edits the low-battery threshold draft.
+    pub fn set_power_low_battery(&mut self, threshold: LowBatteryThreshold) {
+        self.power_draft.low_battery = threshold;
+    }
+
+    /// One-line battery summary, e.g. `Battery 40% (charging)`.
+    pub fn battery_summary(&self) -> String {
+        match &self.power {
+            Some(p) if p.charging => format!("Battery {}% (charging)", p.battery_percent),
+            Some(p) => format!("Battery {}%", p.battery_percent),
+            None => "Battery unknown".into(),
+        }
+    }
+
+    /// The profile the keyboard last reported, if it is awake.
+    pub fn active_profile(&self) -> Option<u8> {
+        let keyboard = self.keyboard.as_ref()?;
+        keyboard.firmware.as_ref().map(|_| keyboard.profile)
+    }
+
+    /// A request to switch profile. `None` while busy, without an awake
+    /// keyboard, for numbers outside 1-6, or when `n` is already active.
+    pub fn select_profile_request(&self, n: u8) -> Option<Request> {
+        let in_range = (1..=PROFILE_COUNT).contains(&n);
+        let current = self.active_profile()?;
+        (in_range && !self.busy && current != n).then_some(Request::SelectProfile(n))
+    }
+
+    /// Whether a profile poll is due at `now`: a keyboard is awake, nothing
+    /// else is in flight and [`POLL_INTERVAL`] has passed since the last one.
+    pub fn should_poll(&self, now: Instant) -> bool {
+        let due = self
+            .last_poll
+            .is_none_or(|last| now.saturating_duration_since(last) >= POLL_INTERVAL);
+        due && !self.busy && !self.polling && !self.devices.is_empty()
+    }
+
+    /// A poll request if one is due, recording that it was sent.
+    pub fn poll_request(&mut self, now: Instant) -> Option<Request> {
+        if !self.should_poll(now) {
+            return None;
+        }
+        self.polling = true;
+        self.last_poll = Some(now);
+        Some(Request::PollProfile)
     }
 
     fn applied(&mut self, result: Result<()>, save: bool) {
@@ -360,6 +668,266 @@ mod tests {
         state.select_effect(effect);
         state.pending = false;
         state
+    }
+
+    fn awake(profile: u8, effect: u8) -> DeviceStatus {
+        DeviceStatus {
+            profile,
+            ..status(effect, true)
+        }
+    }
+
+    fn state_with_keyboard(profile: u8) -> AppState {
+        let mut state = AppState::default();
+        state.on_response(Response::Devices {
+            devices: Ok(MockProvider::with_device().devices),
+            status: Some(Ok(awake(profile, Effect::Static.code()))),
+        });
+        state
+    }
+
+    fn power_status(sleep: SleepTimeout, charging: bool) -> PowerStatus {
+        PowerStatus {
+            settings: PowerSettings {
+                sleep,
+                ..PowerSettings::default()
+            },
+            battery_percent: 40,
+            battery_level: 4,
+            charging,
+            voltage_mv: 3780,
+        }
+    }
+
+    #[test]
+    fn power_read_is_requested_once_after_refresh_when_idle() {
+        let mut state = AppState::default();
+        assert_eq!(state.take_power_request(), None, "nothing found yet");
+        state.on_response(devices(4));
+        state.busy = true;
+        assert_eq!(state.take_power_request(), None, "busy");
+        state.busy = false;
+        assert_eq!(state.take_power_request(), Some(Request::ReadPower));
+        assert_eq!(state.take_power_request(), None, "only once");
+    }
+
+    #[test]
+    fn power_read_is_skipped_for_sleeping_or_missing_keyboards() {
+        let mut state = AppState::default();
+        state.on_response(Response::Devices {
+            devices: Ok(MockProvider::with_device().devices),
+            status: Some(Ok(status(4, false))),
+        });
+        assert_eq!(state.take_power_request(), None);
+        state.on_response(Response::Devices {
+            devices: Ok(vec![]),
+            status: None,
+        });
+        assert_eq!(state.take_power_request(), None);
+    }
+
+    #[test]
+    fn power_response_fills_status_and_draft() {
+        let mut state = state_with_keyboard(1);
+        state.busy = true;
+        let loaded = power_status(SleepTimeout::Minutes10, true);
+        state.on_response(Response::Power(Ok(loaded)));
+        assert!(!state.busy);
+        assert_eq!(state.power, Some(loaded));
+        assert_eq!(state.power_draft.sleep, SleepTimeout::Minutes10);
+        assert!(!state.power_dirty());
+        assert_eq!(state.battery_summary(), "Battery 40% (charging)");
+        assert_eq!(state.apply_power_request(), None, "nothing to apply");
+    }
+
+    #[test]
+    fn power_edits_make_draft_dirty_and_apply_sends_it() {
+        let mut state = state_with_keyboard(1);
+        state.on_response(Response::Power(Ok(power_status(
+            SleepTimeout::Minutes3,
+            false,
+        ))));
+        assert_eq!(state.battery_summary(), "Battery 40%");
+        state.set_power_sleep(SleepTimeout::Never);
+        state.set_power_saving(PowerSaving::Dim);
+        state.set_power_low_battery(LowBatteryThreshold::new(20).unwrap());
+        assert!(state.power_dirty());
+        let Some(Request::ApplyPower(settings)) = state.apply_power_request() else {
+            panic!("expected apply");
+        };
+        assert_eq!(settings, state.power_draft);
+        assert_eq!(settings.sleep, SleepTimeout::Never);
+        state.busy = true;
+        assert_eq!(state.apply_power_request(), None, "busy");
+    }
+
+    #[test]
+    fn power_apply_without_reading_is_refused() {
+        let mut state = AppState::default();
+        state.set_power_sleep(SleepTimeout::Never);
+        assert!(!state.power_dirty());
+        assert_eq!(state.apply_power_request(), None);
+        assert_eq!(state.battery_summary(), "Battery unknown");
+    }
+
+    #[test]
+    fn background_read_keeps_unapplied_edits() {
+        let mut state = state_with_keyboard(1);
+        state.on_response(Response::Power(Ok(power_status(
+            SleepTimeout::Minutes3,
+            false,
+        ))));
+        state.set_power_sleep(SleepTimeout::Never);
+        state.on_response(Response::Power(Ok(power_status(
+            SleepTimeout::Minutes3,
+            true,
+        ))));
+        assert_eq!(state.power_draft.sleep, SleepTimeout::Never);
+        assert!(state.power.unwrap().charging);
+    }
+
+    #[test]
+    fn power_applied_syncs_draft_and_reports() {
+        let mut state = state_with_keyboard(1);
+        state.on_response(Response::Power(Ok(power_status(
+            SleepTimeout::Minutes3,
+            false,
+        ))));
+        state.set_power_sleep(SleepTimeout::Never);
+        let readback = power_status(SleepTimeout::Never, false);
+        state.on_response(Response::PowerApplied(Ok(readback)));
+        assert!(!state.power_dirty());
+        assert_eq!(state.status, Status::Info("Power settings applied.".into()));
+    }
+
+    #[test]
+    fn power_errors_are_shown_and_cleared() {
+        let mut state = state_with_keyboard(1);
+        state.on_response(Response::Power(Err(Error::Timeout)));
+        assert!(state.power_error.as_deref().unwrap().contains("timed out"));
+        assert_ne!(
+            state.status,
+            Status::Error("x".into()),
+            "read errors are quiet"
+        );
+        assert!(!matches!(state.status, Status::Error(_)));
+        state.on_response(Response::PowerApplied(Err(Error::Rejected("51 38".into()))));
+        assert!(matches!(&state.status, Status::Error(m) if m.contains("51 38")));
+        assert!(state.power_error.is_some());
+        state.on_response(Response::Power(Ok(power_status(
+            SleepTimeout::Minutes3,
+            false,
+        ))));
+        assert_eq!(state.power_error, None);
+    }
+
+    #[test]
+    fn select_request_gating() {
+        let mut state = state_with_keyboard(2);
+        assert_eq!(
+            state.select_profile_request(3),
+            Some(Request::SelectProfile(3))
+        );
+        assert_eq!(state.select_profile_request(2), None, "already active");
+        assert_eq!(state.select_profile_request(0), None);
+        assert_eq!(state.select_profile_request(7), None);
+        state.busy = true;
+        assert_eq!(state.select_profile_request(3), None);
+        assert_eq!(AppState::default().select_profile_request(3), None);
+        let asleep = Response::Devices {
+            devices: Ok(MockProvider::with_device().devices),
+            status: Some(Ok(status(0, false))),
+        };
+        let mut state = AppState::default();
+        state.on_response(asleep);
+        assert_eq!(state.active_profile(), None);
+        assert_eq!(state.select_profile_request(3), None);
+    }
+
+    #[test]
+    fn selecting_updates_profile_and_effect() {
+        let mut state = state_with_keyboard(2);
+        state.on_sent(true);
+        state.pending = true;
+        state.on_response(Response::ProfileSelected {
+            result: Ok(awake(5, Effect::Ripple.code())),
+        });
+        assert!(!state.busy);
+        assert_eq!(state.active_profile(), Some(5));
+        assert_eq!(state.settings.effect, Effect::Ripple);
+        assert!(!state.pending);
+        assert_eq!(state.status, Status::Info("Profile 5 active".into()));
+    }
+
+    #[test]
+    fn select_failure_keeps_profile_and_reports() {
+        let mut state = state_with_keyboard(2);
+        state.on_sent(true);
+        state.on_response(Response::ProfileSelected {
+            result: Err(Error::Rejected("51 00".into())),
+        });
+        assert!(!state.busy);
+        assert_eq!(state.active_profile(), Some(2));
+        assert!(matches!(state.status, Status::Error(_)));
+    }
+
+    #[test]
+    fn poll_detects_hotkey_switch() {
+        let mut state = state_with_keyboard(2);
+        state.status = Status::Idle;
+        state.on_response(Response::Polled(Ok(awake(4, Effect::Wave.code()))));
+        assert_eq!(state.active_profile(), Some(4));
+        assert_eq!(state.settings.effect, Effect::Wave);
+        assert_eq!(state.status, Status::Info("Profile 4 active".into()));
+    }
+
+    #[test]
+    fn poll_without_change_is_silent() {
+        let mut state = state_with_keyboard(2);
+        state.status = Status::Idle;
+        state.settings = state.settings.with_effect(Effect::Wave);
+        state.pending = true;
+        state.on_response(Response::Polled(Ok(awake(2, Effect::Static.code()))));
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.settings.effect, Effect::Wave, "edits are kept");
+        assert!(state.pending);
+    }
+
+    #[test]
+    fn poll_errors_and_sleeping_keyboard_leave_state_intact() {
+        let mut state = state_with_keyboard(2);
+        state.status = Status::Idle;
+        state.on_response(Response::Polled(Err(Error::Timeout)));
+        state.on_response(Response::Polled(Ok(status(Effect::Wave.code(), false))));
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.active_profile(), Some(2));
+    }
+
+    #[test]
+    fn poll_response_does_not_clear_busy() {
+        let mut state = state_with_keyboard(2);
+        state.on_sent(true);
+        state.on_response(Response::Polled(Ok(awake(2, 0))));
+        assert!(state.busy, "an Apply is still in flight");
+    }
+
+    #[test]
+    fn poll_timing_and_gating() {
+        let t0 = Instant::now();
+        let state = AppState::default();
+        assert!(!state.should_poll(t0), "no keyboard");
+        let mut state = state_with_keyboard(2);
+        assert_eq!(state.poll_request(t0), Some(Request::PollProfile));
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(!state.should_poll(t1), "previous poll unanswered");
+        state.on_response(Response::Polled(Err(Error::Timeout)));
+        assert!(!state.should_poll(t0 + Duration::from_secs(1)), "too soon");
+        assert!(!state.should_poll(t0), "clock going backwards");
+        assert!(state.should_poll(t1));
+        state.busy = true;
+        assert_eq!(state.poll_request(t1), None, "busy");
+        state.busy = false;
+        assert_eq!(state.poll_request(t1), Some(Request::PollProfile));
     }
 
     #[test]
@@ -629,6 +1197,225 @@ mod tests {
         assert_eq!(quicksand.color_labels()[0], "Row 1 (top)");
         assert_eq!(quicksand.color_labels().len(), 6);
         assert!(state_with(Effect::ColorCycle).color_labels().is_empty());
+    }
+
+    #[test]
+    fn touch_bar_defaults_to_battery_gauge_and_requests_need_an_idle_keyboard() {
+        let state = AppState::default();
+        assert_eq!(state.touch_bar, TouchBarDisplay::BatteryGauge);
+        let full = TouchBarDisplay::FollowLighting;
+        assert_eq!(state.set_touch_bar_request(full), None, "no keyboard");
+        let mut state = state_with_keyboard(1);
+        assert_eq!(
+            state.set_touch_bar_request(full),
+            Some(Request::SetTouchBar(full))
+        );
+        state.on_sent(true);
+        assert_eq!(state.set_touch_bar_request(full), None, "busy");
+    }
+
+    #[test]
+    fn touch_bar_updates_only_on_success() {
+        let mut state = state_with_keyboard(1);
+        let full = TouchBarDisplay::FollowLighting;
+        state.on_response(Response::TouchBarSet {
+            mode: full,
+            result: Err(falchion_core::Error::Timeout),
+        });
+        assert_eq!(state.touch_bar, TouchBarDisplay::BatteryGauge);
+        assert!(matches!(&state.status, Status::Error(m) if m.contains("Touch bar failed")));
+        assert!(!state.busy);
+        state.on_response(Response::TouchBarSet {
+            mode: full,
+            result: Ok(()),
+        });
+        assert_eq!(state.touch_bar, full);
+        assert_eq!(
+            state.status,
+            Status::Info("Touch bar: follows lighting.".into())
+        );
+    }
+
+    fn key(name: &str) -> LedId {
+        falchion_core::Key::parse(name).unwrap().id
+    }
+
+    #[test]
+    fn painting_and_erasing_mark_dirty_only_on_change() {
+        let mut state = AppState {
+            paint_color: Rgb::RED,
+            ..AppState::default()
+        };
+        state.paint_key(key("w"));
+        assert!(state.keys_dirty);
+        assert_eq!(state.key_map.get(key("w")), Some(Rgb::RED));
+        state.keys_dirty = false;
+        state.paint_key(key("w"));
+        assert!(!state.keys_dirty, "same colour is a no-op");
+        state.erase_key(key("a"));
+        assert!(!state.keys_dirty, "nothing to erase");
+        state.erase_key(key("w"));
+        assert!(state.keys_dirty && state.key_map.is_empty());
+    }
+
+    #[test]
+    fn fill_and_clear() {
+        let mut state = AppState {
+            paint_color: Rgb::BLUE,
+            ..AppState::default()
+        };
+        state.clear_keys();
+        assert!(!state.keys_dirty, "clearing an empty map is a no-op");
+        state.fill_keys();
+        assert_eq!(state.key_map.len(), 68);
+        state.keys_dirty = false;
+        state.clear_keys();
+        assert!(state.keys_dirty && state.key_map.is_empty());
+    }
+
+    #[test]
+    fn import_replaces_the_map_and_bad_text_keeps_it() {
+        let mut state = AppState::default();
+        state.import_keys("w red\ns blue\n");
+        assert_eq!(state.key_map.len(), 2);
+        assert!(state.keys_dirty);
+        assert_eq!(state.status, Status::Info("Loaded 2 key colors.".into()));
+        state.keys_dirty = false;
+        state.import_keys("w red\nnope red\n");
+        assert_eq!(state.key_map.len(), 2, "previous map kept");
+        assert!(!state.keys_dirty);
+        assert!(matches!(&state.status, Status::Error(m) if m.contains("line 2")));
+        assert_eq!(
+            ColorMap::from_text(&state.export_keys()).unwrap(),
+            state.key_map
+        );
+    }
+
+    #[test]
+    fn key_files_save_and_load_with_errors_reported() {
+        let path = std::env::temp_dir().join(format!("falchion-gui-{}.txt", std::process::id()));
+        let mut state = AppState {
+            keys_path: path.display().to_string(),
+            paint_color: Rgb::GREEN,
+            ..AppState::default()
+        };
+        state.paint_key(key("esc"));
+        state.save_keys_file();
+        assert!(matches!(&state.status, Status::Info(m) if m.contains("Saved 1")));
+        state.clear_keys();
+        state.load_keys_file();
+        assert_eq!(state.key_map.get(key("esc")), Some(Rgb::GREEN));
+        std::fs::remove_file(&path).unwrap();
+        state.load_keys_file();
+        assert!(matches!(&state.status, Status::Error(m) if m.contains("Could not read")));
+        state.keys_path = path.join("no").join("such").display().to_string();
+        state.save_keys_file();
+        assert!(matches!(&state.status, Status::Error(m) if m.contains("Could not write")));
+    }
+
+    #[test]
+    fn apply_keys_request_is_gated_and_clears_dirty() {
+        let mut state = AppState::default();
+        state.fill_keys();
+        assert_eq!(state.apply_keys_request(), None, "no keyboard");
+        state.on_response(devices(Effect::Wave.code()));
+        state.busy = true;
+        assert_eq!(state.apply_keys_request(), None, "busy");
+        state.busy = false;
+        let request = state.apply_keys_request().unwrap();
+        assert!(matches!(&request, Request::ApplyKeys(m) if m.len() == 68));
+        assert!(!state.keys_dirty);
+    }
+
+    #[test]
+    fn auto_apply_sends_unsent_paint_only_when_enabled() {
+        let mut state = AppState::new();
+        state.on_response(devices(Effect::Wave.code()));
+        state.paint_key(key("w"));
+        assert_eq!(state.take_keys_request(), None, "auto-apply off");
+        state.keys_auto_apply = true;
+        assert!(state.take_keys_request().is_some());
+        assert_eq!(state.take_keys_request(), None, "nothing new to send");
+    }
+
+    #[test]
+    fn reconnect_in_direct_mode_reapplies_a_non_empty_map() {
+        let mut state = AppState::new();
+        state.paint_key(key("w"));
+        state.keys_dirty = false;
+        state.on_response(devices(15));
+        let request = state.take_keys_request().unwrap();
+        assert!(matches!(request, Request::ApplyKeys(m) if m.len() == 1));
+        assert_eq!(state.take_keys_request(), None, "only once");
+    }
+
+    #[test]
+    fn no_reapply_for_empty_map_other_effects_or_sleeping_keyboard() {
+        let mut state = AppState::new();
+        state.on_response(devices(15));
+        assert_eq!(state.take_keys_request(), None, "empty map");
+        state.paint_key(key("w"));
+        state.keys_dirty = false;
+        state.on_response(devices(Effect::Wave.code()));
+        assert_eq!(state.take_keys_request(), None, "built-in effect");
+        state.on_response(Response::Devices {
+            devices: Ok(MockProvider::with_device().devices),
+            status: Some(Ok(status(15, false))),
+        });
+        assert_eq!(state.take_keys_request(), None, "asleep");
+        state.on_response(devices(15));
+        state.busy = true;
+        assert_eq!(state.take_keys_request(), None, "busy keeps it queued");
+        state.busy = false;
+        assert!(state.take_keys_request().is_some());
+    }
+
+    #[test]
+    fn keys_applied_reports_success_and_failure() {
+        let mut state = AppState {
+            busy: true,
+            ..AppState::new()
+        };
+        state.on_response(Response::KeysApplied {
+            count: 3,
+            result: Ok(()),
+        });
+        assert!(!state.busy);
+        assert!(matches!(&state.status, Status::Info(m) if m.contains("3 key colors")));
+        state.on_response(Response::KeysApplied {
+            count: 3,
+            result: Err(Error::Timeout),
+        });
+        assert!(state.keys_dirty, "failed send stays unsent");
+        assert!(matches!(&state.status, Status::Error(m) if m.contains("Key colors failed")));
+    }
+
+    #[test]
+    fn failed_auto_apply_turns_itself_off_instead_of_retrying() {
+        let mut state = AppState::default();
+        state.on_response(devices(15));
+        state.keys_auto_apply = true;
+        state.fill_keys();
+        assert!(state.take_keys_request().is_some());
+        state.on_response(Response::KeysApplied {
+            count: 68,
+            result: Err(Error::Timeout),
+        });
+        assert!(!state.keys_auto_apply);
+        assert!(matches!(&state.status, Status::Error(m) if m.contains("Auto-apply turned off")));
+        assert_eq!(state.take_keys_request(), None, "no retry loop");
+    }
+
+    #[test]
+    fn keys_request_round_trips_through_the_worker() {
+        let provider = MockProvider::with_device();
+        let mut state = AppState::default();
+        state.on_response(devices(15));
+        state.paint_color = Rgb::WHITE;
+        state.fill_keys();
+        let request = state.apply_keys_request().unwrap();
+        state.on_response(handle_request(&provider, request));
+        assert!(matches!(&state.status, Status::Info(m) if m.contains("68 key colors")));
     }
 
     #[test]

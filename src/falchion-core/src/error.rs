@@ -36,6 +36,18 @@ pub enum Error {
     #[error("invalid lighting settings: {0}")]
     InvalidSettings(String),
 
+    /// A profile number outside 1-6.
+    #[error("profile {0} is out of range (1-6)")]
+    InvalidProfile(u8),
+
+    /// A key name or LED ID that is not on the keyboard.
+    #[error("unknown key '{0}'")]
+    InvalidKey(String),
+
+    /// A colour map text file could not be parsed.
+    #[error("invalid color map: {0}")]
+    InvalidColorMap(String),
+
     /// The keyboard answered a command with `FF AA` (not supported).
     #[error("the keyboard rejected command {0}")]
     Rejected(String),
@@ -96,10 +108,18 @@ mod tests {
             (Error::InvalidColor("#zz".into()), "'#zz'"),
             (Error::InvalidSettings("no colors".into()), "no colors"),
             (Error::Rejected("51 2C".into()), "rejected command 51 2C"),
+            (Error::InvalidKey("foo".into()), "unknown key 'foo'"),
+            (Error::InvalidColorMap("line 1".into()), "color map: line 1"),
         ];
         for (err, needle) in cases {
             assert!(err.to_string().contains(needle), "{err}");
         }
+    }
+
+    #[test]
+    fn invalid_profile_message() {
+        let err = Error::InvalidProfile(7);
+        assert_eq!(err.to_string(), "profile 7 is out of range (1-6)");
     }
 
     #[test]

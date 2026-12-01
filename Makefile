@@ -16,7 +16,7 @@ test:
 # Interactive: needs a keyboard and a person. Filter with FALCHION_CASES=wave,ripple;
 # set what to restore with FALCHION_BASELINE="--effect static --color red".
 hw-test:
-	$(CARGO) test -p falchion-cli --test hardware_lighting -- --ignored --nocapture --test-threads=1
+	$(CARGO) test -p falchion-cli --test hardware_lighting --test hardware_profile --test hardware_power --test hardware_touchbar --test hardware_keys -- --ignored --nocapture --test-threads=1
 
 lint:
 	$(CARGO) fmt --all --check

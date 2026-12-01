@@ -4,12 +4,14 @@
 //! against [`falchion_core::MockProvider`].
 
 use std::io::Write;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use falchion_core::{
-    Brightness, ColorMode, DeviceProvider, Direction, Effect, Error, Keyboard, LightingSettings,
-    RawReport, Rgb, Speed, Thickness, Transport, REPORT_LEN,
+    Brightness, ColorMap, ColorMode, DeviceProvider, DeviceStatus, Direction, Effect, Error, Key,
+    Keyboard, LedId, LightingSettings, LowBatteryThreshold, PowerSaving, PowerStatus, RawReport,
+    Rgb, SleepTimeout, Speed, Thickness, TouchBarDisplay, Transport, PROFILE_COUNT, REPORT_LEN,
 };
 
 pub mod hwtest;
@@ -34,11 +36,155 @@ pub enum Command {
     Effects,
     /// Set the keyboard lighting, e.g. `falchion lighting -e wave -d left`.
     Lighting(LightingArgs),
+    /// Show, select or watch the onboard profile (1-6), e.g. `falchion profile select 2`.
+    Profile(ProfileArgs),
+    /// Show or change the wireless power settings, e.g. `falchion power set --sleep 5`.
+    Power(PowerArgs),
+    /// Choose what the touch bar LED strip shows, e.g. `falchion touchbar lighting`.
+    Touchbar(TouchbarArgs),
+    /// Colour individual keys, e.g. `falchion keys set w=red a=red --fill black`.
+    Keys(KeysArgs),
     /// Developer tool: send one raw 64-byte report and print the replies.
     ///
     /// Bytes are hex, e.g. `falchion raw 12 00`. Unspecified bytes are zero.
     /// Use with care: set commands change the keyboard's settings.
     Raw(RawArgs),
+}
+
+/// Arguments for `falchion keys`.
+#[derive(Debug, Args)]
+pub struct KeysArgs {
+    /// What to do.
+    #[command(subcommand)]
+    pub action: KeysAction,
+}
+
+/// Actions of `falchion keys`.
+#[derive(Debug, Subcommand)]
+pub enum KeysAction {
+    /// List key names and their LED IDs.
+    List,
+    /// Colour keys. Keys you do not name go dark unless `--fill` is given.
+    /// Colours are not stored on the keyboard: re-apply after a power cycle.
+    Set(KeysSetArgs),
+    /// Apply a colour map file (see `falchion keys save`; format in the user guide).
+    Apply {
+        /// Path of the colour map file.
+        file: std::path::PathBuf,
+    },
+    /// Write a colour map file without touching the keyboard.
+    Save {
+        /// Path to write.
+        file: std::path::PathBuf,
+        /// What to save.
+        #[command(flatten)]
+        colors: KeysSetArgs,
+    },
+    /// Turn every key off (direct mode, all black).
+    Clear,
+}
+
+/// The colours given on the command line: `KEY=COLOR...` and/or `--fill`.
+#[derive(Debug, Args)]
+pub struct KeysSetArgs {
+    /// Key colours as `KEY=COLOR`, e.g. `w=red esc=#ff8800` (see `falchion keys list`).
+    #[arg(value_parser = parse_assignment, required_unless_present = "fill")]
+    pub assignments: Vec<(LedId, Rgb)>,
+    /// Colour every key first; `KEY=COLOR` entries then override it.
+    #[arg(long)]
+    pub fill: Option<Rgb>,
+}
+
+impl KeysSetArgs {
+    /// The colour map these arguments describe.
+    pub fn to_map(&self) -> ColorMap {
+        let mut map = ColorMap::new();
+        if let Some(fill) = self.fill {
+            map.fill(fill);
+        }
+        for (id, color) in &self.assignments {
+            map.set(*id, *color);
+        }
+        map
+    }
+}
+
+/// Parses `KEY=COLOR`. The key may itself be `=`, so the split is on the last `=`.
+pub fn parse_assignment(text: &str) -> std::result::Result<(LedId, Rgb), String> {
+    let (key, color) = text
+        .rsplit_once('=')
+        .ok_or_else(|| format!("'{text}': expected KEY=COLOR, e.g. w=red"))?;
+    let key = Key::parse(key).map_err(|e| e.to_string())?;
+    let color: Rgb = color.parse().map_err(|e: Error| e.to_string())?;
+    Ok((key.id, color))
+}
+
+/// Arguments for `falchion profile`.
+#[derive(Debug, Args)]
+pub struct ProfileArgs {
+    /// What to do; defaults to `show`.
+    #[command(subcommand)]
+    pub action: Option<ProfileAction>,
+}
+
+/// Actions of `falchion profile`.
+#[derive(Debug, Subcommand)]
+pub enum ProfileAction {
+    /// Print the active profile.
+    Show,
+    /// Switch to a profile. Unsaved live lighting changes are lost.
+    Select {
+        /// Profile number: 1-5, or 6 for the default profile.
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=PROFILE_COUNT as i64))]
+        profile: u8,
+    },
+    /// Print a line whenever the profile changes (e.g. Fn+A/S/D/F/G). Ctrl-C stops.
+    Watch {
+        /// Time between checks, in milliseconds.
+        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u64).range(50..))]
+        interval_ms: u64,
+    },
+}
+
+/// Arguments for `falchion power`.
+#[derive(Debug, Args)]
+pub struct PowerArgs {
+    /// What to do; defaults to `show`.
+    #[command(subcommand)]
+    pub action: Option<PowerAction>,
+}
+
+/// Actions of `falchion power`.
+#[derive(Debug, Subcommand)]
+pub enum PowerAction {
+    /// Print battery state and the power settings.
+    Show,
+    /// Change power settings; options you leave out stay as they are.
+    Set(PowerSetArgs),
+}
+
+/// Options of `falchion power set`. At least one is required.
+#[derive(Debug, Args)]
+pub struct PowerSetArgs {
+    /// Idle time before the lights go off: 1, 2, 3, 5, 10 (minutes) or never.
+    #[arg(long, required_unless_present_any = ["saving", "low_battery"])]
+    pub sleep: Option<SleepTimeout>,
+    /// Lights below the low-battery threshold: off, lights-off or dim.
+    #[arg(long)]
+    pub saving: Option<PowerSaving>,
+    /// Battery level that triggers the alert: never, 10, 20, 30, 40 or 50 (%).
+    #[arg(long)]
+    pub low_battery: Option<LowBatteryThreshold>,
+}
+
+/// Arguments for `falchion touchbar`.
+#[derive(Debug, Args)]
+pub struct TouchbarArgs {
+    /// `battery` (battery gauge, the default) or `lighting` (follow the lighting effect).
+    pub mode: TouchBarDisplay,
+    /// Also save to the active profile (experimental: persistence is untested).
+    #[arg(long)]
+    pub save: bool,
 }
 
 /// Arguments for `falchion raw`.
@@ -208,8 +354,170 @@ pub fn run<P: DeviceProvider>(cli: &Cli, provider: &P, out: &mut dyn Write) -> R
         Command::Info => info(provider, out),
         Command::Effects => effects(out),
         Command::Lighting(args) => lighting(provider, args, out),
+        Command::Profile(args) => profile(provider, args, out),
+        Command::Power(args) => power(provider, args, out),
+        Command::Touchbar(args) => touchbar(provider, args, out),
+        Command::Keys(args) => keys(provider, args, out),
         Command::Raw(args) => raw(provider, args, out),
     }
+}
+
+fn effect_name(status: &DeviceStatus) -> String {
+    match status.effect() {
+        Some(effect) => effect.name().to_string(),
+        None if status.effect_code == 15 => "per-key (direct)".to_string(),
+        None => format!("unknown ({})", status.effect_code),
+    }
+}
+
+fn profile<P: DeviceProvider>(provider: &P, args: &ProfileArgs, out: &mut dyn Write) -> Result<()> {
+    let (_, transport) = provider.open_first()?;
+    let mut keyboard = Keyboard::new(transport);
+    match args.action.as_ref().unwrap_or(&ProfileAction::Show) {
+        ProfileAction::Show => {
+            let status = keyboard.status()?;
+            if status.firmware.is_none() {
+                writeln!(out, "{ASLEEP}")?;
+            } else {
+                writeln!(out, "Profile: {}", status.profile)?;
+            }
+        }
+        ProfileAction::Select { profile } => {
+            let status = keyboard.select_profile(*profile)?;
+            let effect = effect_name(&status);
+            writeln!(
+                out,
+                "Selected profile {} (effect: {effect}).",
+                status.profile
+            )?;
+        }
+        ProfileAction::Watch { interval_ms } => {
+            let interval = Duration::from_millis(*interval_ms);
+            writeln!(out, "Watching the active profile. Press Ctrl-C to stop.")?;
+            watch_loop(&mut keyboard, out, None, &mut || {
+                std::thread::sleep(interval)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn power<P: DeviceProvider>(provider: &P, args: &PowerArgs, out: &mut dyn Write) -> Result<()> {
+    let (_, transport) = provider.open_first()?;
+    let mut keyboard = Keyboard::new(transport);
+    match args.action.as_ref().unwrap_or(&PowerAction::Show) {
+        PowerAction::Show => {}
+        PowerAction::Set(set) => {
+            if let Some(sleep) = set.sleep {
+                keyboard.set_sleep_timeout(sleep)?;
+            }
+            if let Some(saving) = set.saving {
+                keyboard.set_power_saving(saving)?;
+            }
+            if let Some(threshold) = set.low_battery {
+                keyboard.set_low_battery(threshold)?;
+            }
+            writeln!(out, "Power settings applied. Now:")?;
+        }
+    }
+    let status = keyboard.power_status()?;
+    write!(out, "{}", format_power(&status))?;
+    Ok(())
+}
+
+fn keys<P: DeviceProvider>(provider: &P, args: &KeysArgs, out: &mut dyn Write) -> Result<()> {
+    use anyhow::Context;
+    match &args.action {
+        KeysAction::List => {
+            for key in falchion_core::KEYS {
+                writeln!(out, "{:<7} {}", key.name, key.id.value())?;
+            }
+        }
+        KeysAction::Save { file, colors } => {
+            let map = colors.to_map();
+            std::fs::write(file, map.to_text())
+                .with_context(|| format!("writing {}", file.display()))?;
+            writeln!(out, "Saved {} key colors to {}.", map.len(), file.display())?;
+        }
+        action => {
+            let map = match action {
+                KeysAction::Set(colors) => colors.to_map(),
+                KeysAction::Apply { file } => {
+                    let text = std::fs::read_to_string(file)
+                        .with_context(|| format!("reading {}", file.display()))?;
+                    ColorMap::from_text(&text)?
+                }
+                _ => {
+                    let mut map = ColorMap::new();
+                    map.fill(Rgb::BLACK);
+                    map
+                }
+            };
+            let (_, transport) = provider.open_first()?;
+            Keyboard::new(transport).apply_colors(&map)?;
+            writeln!(out, "Applied {} key colors.", map.len())?;
+        }
+    }
+    Ok(())
+}
+
+fn touchbar<P: DeviceProvider>(
+    provider: &P,
+    args: &TouchbarArgs,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let (_, transport) = provider.open_first()?;
+    let mut keyboard = Keyboard::new(transport);
+    keyboard.set_touch_bar_display(args.mode)?;
+    if args.save {
+        keyboard.save()?;
+    }
+    let saved = if args.save { " (saved)" } else { "" };
+    writeln!(out, "Touch bar: {}{saved}", args.mode)?;
+    Ok(())
+}
+
+/// Formats battery state and power settings, one item per line.
+pub fn format_power(status: &PowerStatus) -> String {
+    let charging = if status.charging { ", charging" } else { "" };
+    let volts = f64::from(status.voltage_mv) / 1000.0;
+    let settings = &status.settings;
+    format!(
+        "Battery: {}%{charging} ({volts:.2} V)\nSleep after: {}\nPower saving: {}\nLow-battery alert: {}\n",
+        status.battery_percent, settings.sleep, settings.saving, settings.low_battery
+    )
+}
+
+const ASLEEP: &str = "Keyboard asleep or not connected: press a key, then try again.";
+
+/// Polls the active profile and prints a line at the start and whenever it
+/// changes. Stops after `polls` checks (`None` = forever); `sleep` runs
+/// between checks. Polls that find the keyboard asleep are skipped.
+pub fn watch_loop<T: Transport>(
+    keyboard: &mut Keyboard<T>,
+    out: &mut dyn Write,
+    polls: Option<usize>,
+    sleep: &mut dyn FnMut(),
+) -> Result<()> {
+    let mut last = None;
+    let mut done = 0;
+    while polls.is_none_or(|max| done < max) {
+        if done > 0 {
+            sleep();
+        }
+        done += 1;
+        let status = keyboard.status()?;
+        if status.firmware.is_none() || last == Some(status.profile) {
+            continue;
+        }
+        match last {
+            None => writeln!(out, "Profile: {}", status.profile)?,
+            Some(old) => writeln!(out, "Profile changed: {old} -> {}", status.profile)?,
+        }
+        last = Some(status.profile);
+        out.flush()?;
+    }
+    Ok(())
 }
 
 fn list<P: DeviceProvider>(provider: &P, out: &mut dyn Write) -> Result<()> {
@@ -243,12 +551,7 @@ fn info<P: DeviceProvider>(provider: &P, out: &mut dyn Write) -> Result<()> {
         return Ok(());
     }
     writeln!(out, "Profile: {}", status.profile)?;
-    let effect = match status.effect() {
-        Some(effect) => effect.name().to_string(),
-        None if status.effect_code == 15 => "per-key (direct)".to_string(),
-        None => format!("unknown ({})", status.effect_code),
-    };
-    writeln!(out, "Effect: {effect}")?;
+    writeln!(out, "Effect: {}", effect_name(&status))?;
     Ok(())
 }
 
@@ -336,6 +639,356 @@ mod tests {
             Command::Lighting(lighting) => lighting.to_settings(),
             other => panic!("parsed {other:?}"),
         }
+    }
+
+    fn power_reply(fill: &[(usize, u8)]) -> falchion_core::RawReport {
+        let mut raw = [0u8; REPORT_LEN];
+        raw[..2].copy_from_slice(&[0x12, 0x01]);
+        for &(at, value) in fill {
+            raw[at] = value;
+        }
+        raw
+    }
+
+    fn silent_provider() -> MockProvider {
+        MockProvider {
+            transport: falchion_core::MockTransport::new(),
+            ..MockProvider::with_device()
+        }
+    }
+
+    const POWER_SAMPLE: [(usize, u8); 7] = [
+        (6, 2),
+        (7, 2),
+        (8, 1),
+        (9, 5),
+        (10, 40),
+        (11, 0x3E),
+        (12, 0x0F),
+    ];
+
+    #[test]
+    fn power_show_prints_battery_and_settings() {
+        for args in [&["power"][..], &["power", "show"]] {
+            let provider = silent_provider();
+            provider.transport.queue_raw(power_reply(&POWER_SAMPLE));
+            let (result, out) = exec(args, &provider);
+            assert!(result.is_ok(), "{result:?}");
+            assert!(out.contains("Battery: 40%, charging (3.90 V)"), "{out}");
+            assert!(out.contains("Sleep after: 3 min"));
+            assert!(out.contains("Power saving: dim"));
+            assert!(out.contains("Low-battery alert: 50%"));
+            assert_eq!(wire_commands(&provider), [Wire::PowerInfo]);
+        }
+    }
+
+    #[test]
+    fn power_show_not_charging_and_never() {
+        let provider = silent_provider();
+        provider
+            .transport
+            .queue_raw(power_reply(&[(6, 255), (10, 90)]));
+        let (_, out) = exec(&["power"], &provider);
+        assert!(out.contains("Battery: 90% ("));
+        assert!(out.contains("Sleep after: never"));
+        assert!(out.contains("Low-battery alert: never"));
+    }
+
+    #[test]
+    fn power_set_sends_only_given_options_then_reads_back() {
+        let provider = MockProvider::with_device();
+        let (result, out) = exec(&["power", "set", "--sleep", "5"], &provider);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(out.contains("applied"));
+        assert_eq!(
+            wire_commands(&provider),
+            [Wire::SetSleepTimeout, Wire::PowerInfo]
+        );
+        assert_eq!(provider.transport.written()[0][4], 3);
+
+        let provider = MockProvider::with_device();
+        let args = [
+            "power",
+            "set",
+            "--sleep",
+            "never",
+            "--saving",
+            "dim",
+            "--low-battery",
+            "30",
+        ];
+        let (result, _) = exec(&args, &provider);
+        assert!(result.is_ok());
+        let expected = [
+            Wire::SetSleepTimeout,
+            Wire::SetPowerSaving,
+            Wire::SetLowBattery,
+            Wire::PowerInfo,
+        ];
+        assert_eq!(wire_commands(&provider), expected);
+        let written = provider.transport.written();
+        assert_eq!((written[0][4], written[1][4], written[2][4]), (255, 2, 3));
+    }
+
+    #[test]
+    fn power_set_single_options() {
+        let provider = MockProvider::with_device();
+        exec(&["power", "set", "--saving", "lights-off"], &provider)
+            .0
+            .unwrap();
+        assert_eq!(wire_commands(&provider)[0], Wire::SetPowerSaving);
+        let provider = MockProvider::with_device();
+        exec(&["power", "set", "--low-battery", "never"], &provider)
+            .0
+            .unwrap();
+        assert_eq!(wire_commands(&provider)[0], Wire::SetLowBattery);
+    }
+
+    #[test]
+    fn power_set_rejects_bad_input() {
+        let bad = [
+            vec!["power", "set"],
+            vec!["power", "set", "--sleep", "7"],
+            vec!["power", "set", "--sleep", ""],
+            vec!["power", "set", "--low-battery", "15"],
+            vec!["power", "set", "--low-battery", "60"],
+            vec!["power", "set", "--saving", "soon"],
+            vec!["power", "bogus"],
+        ];
+        for args in bad {
+            let argv = std::iter::once("falchion").chain(args.clone());
+            assert!(Cli::try_parse_from(argv).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn power_errors_without_device_or_on_rejection() {
+        let (result, out) = exec(&["power"], &MockProvider::default());
+        assert!(result.is_err() && out.is_empty());
+        let provider = silent_provider();
+        let mut rejection = [0u8; REPORT_LEN];
+        rejection[..2].copy_from_slice(&[0xFF, 0xAA]);
+        provider.transport.queue_raw(rejection);
+        let (result, _) = exec(&["power", "set", "--sleep", "1"], &provider);
+        assert!(result.unwrap_err().to_string().contains("51 38"));
+        let (result, _) = exec(&["power"], &silent_provider());
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn touchbar_sends_one_report() {
+        let provider = MockProvider::with_device();
+        let (result, out) = exec(&["touchbar", "lighting"], &provider);
+        result.unwrap();
+        assert_eq!(out, "Touch bar: follows lighting\n");
+        assert_eq!(wire_commands(&provider), [Wire::TouchBarDisplay]);
+        assert_eq!(provider.transport.written()[0][..5], [0x51, 0x0A, 0, 0, 0]);
+        let provider = MockProvider::with_device();
+        let (_, out) = exec(&["touchbar", "BATTERY"], &provider);
+        assert_eq!(out, "Touch bar: battery gauge\n");
+        assert_eq!(provider.transport.written()[0][4], 1);
+    }
+
+    #[test]
+    fn touchbar_save_sends_save_after() {
+        let provider = MockProvider::with_device();
+        let (result, out) = exec(&["touchbar", "lighting", "--save"], &provider);
+        result.unwrap();
+        assert!(out.contains("(saved)"));
+        assert_eq!(
+            wire_commands(&provider),
+            [Wire::TouchBarDisplay, Wire::Save]
+        );
+    }
+
+    #[test]
+    fn touchbar_rejects_bad_input_and_failures() {
+        for args in [
+            vec!["touchbar"],
+            vec!["touchbar", "blue"],
+            vec!["touchbar", ""],
+        ] {
+            let argv = std::iter::once("falchion").chain(args.clone());
+            assert!(Cli::try_parse_from(argv).is_err(), "accepted {args:?}");
+        }
+        let (result, out) = exec(&["touchbar", "lighting"], &MockProvider::default());
+        assert!(result.is_err() && out.is_empty());
+        let provider = silent_provider();
+        let mut rejection = [0u8; REPORT_LEN];
+        rejection[..2].copy_from_slice(&[0xFF, 0xAA]);
+        provider.transport.queue_raw(rejection);
+        let (result, _) = exec(&["touchbar", "lighting", "--save"], &provider);
+        assert!(result.unwrap_err().to_string().contains("51 0A"));
+        assert_eq!(wire_commands(&provider), [Wire::TouchBarDisplay]);
+    }
+
+    fn temp_file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("falchion-cli-{}-{name}", std::process::id()))
+    }
+
+    /// (led id, r, g, b) of every key sent in the direct-colour reports.
+    fn sent_key_colors(provider: &MockProvider) -> Vec<(u8, u8, u8, u8)> {
+        let mut sent = Vec::new();
+        for raw in provider.transport.written() {
+            if raw[..2] == [0xC0, 0x81] {
+                for i in 0..raw[2] as usize {
+                    let at = 4 + i * 4;
+                    sent.push((raw[at], raw[at + 1], raw[at + 2], raw[at + 3]));
+                }
+            }
+        }
+        sent
+    }
+
+    /// Colours of the keys that are not black. Every apply sends a full frame
+    /// (68 keys), so dark keys are sent as black.
+    fn lit_key_colors(provider: &MockProvider) -> Vec<(u8, u8, u8, u8)> {
+        let sent = sent_key_colors(provider);
+        assert_eq!(sent.len(), 68, "a complete frame");
+        sent.into_iter()
+            .filter(|&(_, r, g, b)| (r, g, b) != (0, 0, 0))
+            .collect()
+    }
+
+    #[test]
+    fn keys_list_prints_every_key_with_its_id() {
+        let (result, out) = exec(&["keys", "list"], &MockProvider::default());
+        result.unwrap();
+        assert_eq!(out.lines().count(), 68);
+        assert!(out.contains("w       17\n"), "{out}");
+    }
+
+    #[test]
+    fn keys_set_lights_named_keys_and_blanks_the_rest() {
+        let provider = MockProvider::with_device();
+        let (result, out) = exec(&["keys", "set", "w=red", "A=#00ff00"], &provider);
+        result.unwrap();
+        assert_eq!(out, "Applied 2 key colors.\n");
+        let mut expected = vec![Wire::SetEffect];
+        expected.extend([Wire::DirectColor; 5]);
+        assert_eq!(wire_commands(&provider), expected);
+        assert_eq!(
+            lit_key_colors(&provider),
+            [(10, 0, 255, 0), (17, 255, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn keys_set_fill_then_override() {
+        let provider = MockProvider::with_device();
+        let args = ["keys", "set", "esc=red", "--fill", "black"];
+        let (result, out) = exec(&args, &provider);
+        result.unwrap();
+        assert_eq!(out, "Applied 68 key colors.\n");
+        let sent = sent_key_colors(&provider);
+        assert_eq!(sent.len(), 68);
+        assert!(sent.contains(&(0, 255, 0, 0)));
+        assert_eq!(sent.iter().filter(|k| k.1 == 255).count(), 1);
+        // Fill alone is fine too.
+        let provider = MockProvider::with_device();
+        exec(&["keys", "set", "--fill", "blue"], &provider)
+            .0
+            .unwrap();
+        assert_eq!(sent_key_colors(&provider).len(), 68);
+    }
+
+    #[test]
+    fn keys_set_accepts_equals_key() {
+        assert_eq!(
+            parse_assignment("==red"),
+            Ok((Key::parse("=").unwrap().id, Rgb::RED))
+        );
+    }
+
+    #[test]
+    fn keys_clear_blacks_out_every_key() {
+        let provider = MockProvider::with_device();
+        let (result, out) = exec(&["keys", "clear"], &provider);
+        result.unwrap();
+        assert_eq!(out, "Applied 68 key colors.\n");
+        assert!(sent_key_colors(&provider)
+            .iter()
+            .all(|k| k.1 == 0 && k.2 == 0 && k.3 == 0));
+    }
+
+    #[test]
+    fn keys_rejects_bad_input_before_touching_the_device() {
+        let bad = [
+            vec!["keys"],
+            vec!["keys", "set"],
+            vec!["keys", "set", "w"],
+            vec!["keys", "set", "foo=red"],
+            vec!["keys", "set", "w=notacolor"],
+            vec!["keys", "set", "id:98=red"],
+            vec!["keys", "set", "--fill", "nope"],
+            vec!["keys", "apply"],
+            vec!["keys", "save", "x.txt"],
+        ];
+        for args in bad {
+            let argv = std::iter::once("falchion").chain(args.clone());
+            assert!(Cli::try_parse_from(argv).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn keys_set_fails_without_device_or_on_rejection() {
+        let (result, out) = exec(&["keys", "set", "w=red"], &MockProvider::default());
+        assert!(result.is_err() && out.is_empty());
+        let provider = silent_provider();
+        let mut rejection = [0u8; REPORT_LEN];
+        rejection[..2].copy_from_slice(&[0xFF, 0xAA]);
+        provider.transport.queue_raw(rejection);
+        let (result, _) = exec(&["keys", "set", "w=red"], &provider);
+        assert!(result.unwrap_err().to_string().contains("51 2C"));
+    }
+
+    #[test]
+    fn keys_save_then_apply_round_trips_through_a_file() {
+        let path = temp_file("roundtrip.txt");
+        let file = path.to_str().unwrap();
+        let (result, out) = exec(
+            &["keys", "save", file, "w=red", "s=#0000ff"],
+            &MockProvider::default(),
+        );
+        result.unwrap();
+        assert!(out.starts_with("Saved 2 key colors"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "w #ff0000\ns #0000ff\n"
+        );
+        let provider = MockProvider::with_device();
+        let (result, out) = exec(&["keys", "apply", file], &provider);
+        result.unwrap();
+        assert_eq!(out, "Applied 2 key colors.\n");
+        assert_eq!(
+            lit_key_colors(&provider),
+            [(17, 255, 0, 0), (18, 0, 0, 255)]
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn keys_apply_rejects_malformed_and_missing_files() {
+        let path = temp_file("bad.txt");
+        std::fs::write(&path, "w red\nbogus red\n").unwrap();
+        let provider = MockProvider::with_device();
+        let (result, _) = exec(&["keys", "apply", path.to_str().unwrap()], &provider);
+        assert!(result.unwrap_err().to_string().contains("line 2"));
+        assert!(provider.transport.written().is_empty());
+        std::fs::remove_file(&path).unwrap();
+        let missing = temp_file("missing.txt");
+        let (result, _) = exec(&["keys", "apply", missing.to_str().unwrap()], &provider);
+        assert!(format!("{:#}", result.unwrap_err()).contains("reading"));
+    }
+
+    #[test]
+    fn keys_save_reports_unwritable_paths() {
+        let dir = temp_file("nodir").join("sub").join("map.txt");
+        let (result, _) = exec(
+            &["keys", "save", dir.to_str().unwrap(), "w=red"],
+            &MockProvider::default(),
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("writing"));
     }
 
     #[test]
@@ -558,6 +1211,160 @@ mod tests {
     fn lighting_without_device_fails() {
         let (result, _) = exec(&["lighting"], &MockProvider::default());
         assert!(result.is_err());
+    }
+
+    fn profile_info(profile: u8, firmware_flag: u8) -> Report {
+        info_reply(&[0, 0, 1, 2, 3, 0, 6, 4, profile, firmware_flag])
+    }
+
+    #[test]
+    fn profile_parses_actions() {
+        let Command::Profile(args) = parse(&["profile", "select", "3"]).command else {
+            panic!("not a profile command");
+        };
+        assert!(matches!(
+            args.action,
+            Some(ProfileAction::Select { profile: 3 })
+        ));
+        let Command::Profile(args) = parse(&["profile"]).command else {
+            panic!("not a profile command");
+        };
+        assert!(args.action.is_none());
+        assert!(Cli::try_parse_from(["falchion", "profile", "select", "6"]).is_ok());
+    }
+
+    #[test]
+    fn profile_parse_rejects_bad_values() {
+        let bad: [&[&str]; 6] = [
+            &["profile", "select", "0"],
+            &["profile", "select", "7"],
+            &["profile", "select", "abc"],
+            &["profile", "select"],
+            &["profile", "watch", "--interval-ms", "1"],
+            &["profile", "bogus"],
+        ];
+        for args in bad {
+            let argv = std::iter::once("falchion").chain(args.iter().copied());
+            assert!(Cli::try_parse_from(argv).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn profile_show_prints_active_profile() {
+        for args in [&["profile"][..], &["profile", "show"][..]] {
+            let provider = MockProvider::with_device();
+            provider.transport.queue_response(&profile_info(4, 0));
+            let (result, out) = exec(args, &provider);
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(out, "Profile: 4\n");
+        }
+    }
+
+    #[test]
+    fn profile_show_reports_sleeping_keyboard() {
+        let provider = MockProvider::with_device();
+        provider.transport.queue_response(&profile_info(4, 0xFF));
+        let (result, out) = exec(&["profile"], &provider);
+        assert!(result.is_ok());
+        assert!(out.contains("asleep"), "{out}");
+        assert!(!out.contains("Profile:"));
+    }
+
+    #[test]
+    fn profile_select_sends_and_reports_effect() {
+        let provider = MockProvider {
+            transport: falchion_core::MockTransport::new(),
+            ..MockProvider::with_device()
+        };
+        let echo = Report::select_profile(3).unwrap();
+        provider.transport.queue_response(&echo);
+        provider
+            .transport
+            .queue_response(&info_reply(&[0, 0, 1, 2, 3, 0, 6, 0, 3, 0]));
+        let (result, out) = exec(&["profile", "select", "3"], &provider);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(out, "Selected profile 3 (effect: static).\n");
+        let written = provider.transport.written();
+        assert_eq!(written[0][..5], [0x51, 0x00, 0, 0, 3]);
+        assert_eq!(written.len(), 2);
+    }
+
+    #[test]
+    fn profile_select_errors() {
+        let (result, _) = exec(&["profile", "select", "2"], &MockProvider::default());
+        let err = result.unwrap_err().downcast::<Error>().unwrap();
+        assert_eq!(err, Error::DeviceNotFound);
+
+        let provider = MockProvider {
+            transport: falchion_core::MockTransport::new(),
+            ..MockProvider::with_device()
+        };
+        let (result, out) = exec(&["profile", "select", "2"], &provider);
+        assert!(result.is_err());
+        assert!(out.is_empty());
+    }
+
+    fn scripted(profiles: &[(u8, u8)]) -> Keyboard<falchion_core::MockTransport> {
+        let mock = falchion_core::MockTransport::new();
+        for &(profile, flag) in profiles {
+            mock.queue_response(&profile_info(profile, flag));
+        }
+        Keyboard::new(mock).with_timeout(10)
+    }
+
+    #[test]
+    fn watch_prints_only_changes_and_stops() {
+        let mut keyboard = scripted(&[(1, 0), (1, 0), (3, 0), (3, 0), (6, 0)]);
+        let mut out = Vec::new();
+        let mut sleeps = 0;
+        watch_loop(&mut keyboard, &mut out, Some(5), &mut || sleeps += 1).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "Profile: 1\nProfile changed: 1 -> 3\nProfile changed: 3 -> 6\n"
+        );
+        assert_eq!(sleeps, 4);
+    }
+
+    #[test]
+    fn watch_skips_sleeping_keyboard() {
+        let mut keyboard = scripted(&[(1, 0xFF), (2, 0), (2, 0xFF)]);
+        let mut out = Vec::new();
+        watch_loop(&mut keyboard, &mut out, Some(3), &mut || {}).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "Profile: 2\n");
+    }
+
+    #[test]
+    fn watch_propagates_errors() {
+        let mut keyboard = scripted(&[(1, 0)]);
+        let mut out = Vec::new();
+        let result = watch_loop(&mut keyboard, &mut out, Some(3), &mut || {});
+        assert_eq!(
+            result.unwrap_err().downcast::<Error>().unwrap(),
+            Error::Timeout
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "Profile: 1\n");
+    }
+
+    #[test]
+    fn profile_watch_without_device_fails() {
+        let (result, _) = exec(&["profile", "watch"], &MockProvider::default());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn profile_watch_runs_until_the_keyboard_stops_answering() {
+        // Echoing mock: first poll reads zeros (profile 0), then the queue is
+        // empty and the next write is echoed with the wrong bytes -> not an
+        // endless loop because a read error ends it.
+        let provider = MockProvider {
+            transport: falchion_core::MockTransport::new(),
+            ..MockProvider::with_device()
+        };
+        provider.transport.queue_response(&profile_info(2, 0));
+        let (result, out) = exec(&["profile", "watch", "--interval-ms", "50"], &provider);
+        assert!(result.is_err());
+        assert!(out.contains("Profile: 2"));
     }
 
     fn strings(tokens: &[&str]) -> Vec<String> {

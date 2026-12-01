@@ -33,6 +33,14 @@ Cargo build output goes to `target/`. Packaged binaries go to `dist/`. Both are 
 - `FALCHION_BASELINE="--effect static --color red --brightness 4"` sets what is restored, in `falchion lighting` syntax. The keyboard can't report its colours, so without it the baseline is the active effect (read with `12 00`) with default options at 50% brightness.
 - Nothing is saved (`50 55` is never sent). If the baseline was wrong, re-apply your usual lighting, or switch the keyboard off and on to reload its saved profile.
 
+`tests/hardware_profile.rs` (also run by `make hw-test`) runs `hwtest::run_profile_cases`: `profile-select` (another of profiles 1-5), `profile-default` (profile 6) and `profile-hotkey` (you press Fn+A/S/D/F/G; polling must report the change). Each checks the read-back (`12 00`), asks you to confirm, then switches back to the starting profile. `FALCHION_CASES` filters them too, and a run whose filter matches no case in a file skips that file.
+
+`tests/hardware_power.rs` runs `hwtest::run_power_cases`: `power-sleep-1min`, `power-sleep-never` (asks first, takes over 2 minutes), `power-low-battery-lights-off` and `power-low-battery-dim` (skipped unless the battery is below 50%). Each applies the setting, checks the `12 01` read-back, asks you to confirm what you see, then restores the values read at the start. A final automatic check confirms all three match the baseline. Sleep and low-battery saving don't apply on USB power, so on a wired connection the run is skipped (`power-wired`) with a message to switch to the 2.4 GHz dongle.
+
+`tests/hardware_touchbar.rs` runs `hwtest::run_touchbar_cases`: `touchbar-lighting` (does the strip mimic the keyboard lighting effect?) and `touchbar-battery` (does it show the battery level?). The mode cannot be read back, so the baseline is assumed to be the battery gauge, which is restored at the end (also after a failure). A final `touchbar-restore` outcome reports whether that last write succeeded.
+
+`tests/hardware_keys.rs` runs `hwtest::run_keys_cases`: `keys-wasd`, `keys-arrows`, `keys-numbers` (rainbow), `keys-all-white` (all 68), `keys-file` (map loaded from a file) and `keys-fill`. Each paints the keys, asks you to confirm, and at the end re-applies the previous built-in effect (or `FALCHION_BASELINE`), because per-key colours can't be read back. If the keyboard started in per-key mode, all keys are blanked instead. The keyboard only reports the active effect, not its colours, speed or direction, so the restored effect uses default options: pass `FALCHION_BASELINE="--effect starry-night --color red ..."` (your usual `falchion lighting` arguments) to restore it exactly. A final `keys-restore` asks whether it looks as before.
+
 New features must add cases here. Keep the runner logic in `hwtest.rs` (unit-tested with `MockProvider` and a scripted `Tester`).
 
 ## Probing the keyboard

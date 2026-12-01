@@ -10,7 +10,7 @@ falchion-gui ─┘                 └─> mock (in falchion-core, tests)
 
 | Crate | Kind | Responsibility |
 |---|---|---|
-| `falchion-core` | lib | Domain types (`Rgb`, `Effect`, `LightingSettings`), report encoding (`protocol`), `Keyboard` operations (send, wait for the echo), `Transport`/`DeviceProvider` traits, mocks. No I/O. |
+| `falchion-core` | lib | Domain types (`Rgb`, `Effect`, `LightingSettings`, `power` settings and battery status), report encoding (`protocol`), `keymap` (68 keys, `LedId = column*8+row`, GUI `LAYOUT`), `colormap` (`ColorMap` + text file format), `Keyboard` operations (send, wait for the echo; `C0 81` is acknowledged by `C0 82`, see `Command::reply_bytes`), `Transport`/`DeviceProvider` traits, mocks. No I/O. |
 | `falchion-hid` | lib | `HidProvider`/`HidTransport` over [hidapi](https://crates.io/crates/hidapi). `discovery.rs` holds the testable filtering logic; `backend.rs` is the thin hardware wrapper. |
 | `falchion-cli` | bin `falchion` | clap command definitions and `run()`; `main.rs` only wires in `HidProvider`. `hwtest.rs` holds the interactive hardware-test runner used by `tests/hardware_lighting.rs`. |
 | `falchion-gui` | bin `falchion-gui` | egui/eframe desktop app. `worker.rs` runs all device I/O on a background thread, `state.rs` holds UI behaviour, and `app.rs` only renders. |
@@ -31,6 +31,8 @@ falchion-gui ─┘                 └─> mock (in falchion-core, tests)
 **Never call a `DeviceProvider` on the GUI thread.** On macOS, hidapi's `hid_enumerate` pumps the calling thread's CFRunLoop. On the main thread that re-enters winit's event handler, which panics inside a C callback ("tried to handle event while another event is currently being handled") and aborts the app. The GUI sends `worker::Request`s to `Worker` and applies the `Response`s in `update()`. The CLI has no event loop, so it calls hidapi directly.
 
 ## Adding a feature (e.g. macros, key remap)
+
+Per-feature plans and status: [plans/README.md](plans/README.md). Implemented: profile select, power settings, touch bar display, per-key colour. Blocked on protocol research: key remap, macros, touch bar actions, gaming mode.
 
 1. Find the packets (USB capture, or probe the keyboard with `falchion raw`: see [DEVELOPMENT.md](DEVELOPMENT.md#probing-the-keyboard)) and document them in [PROTOCOL.md](PROTOCOL.md). Only build on commands marked ✓ (tested on hardware).
 2. Add types plus a `Report::...` constructor in `falchion-core`, and a `Keyboard` method. Test both success and failure paths.

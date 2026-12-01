@@ -1,6 +1,6 @@
 # Falchion feature catalog
 
-What Armoury Crate can configure on the ROG Falchion, and how much of each feature we can reproduce. This is the feature roadmap. Byte-level details belong in [PROTOCOL.md](PROTOCOL.md).
+What Armoury Crate can configure on the ROG Falchion, and how much of each feature we can reproduce. This is the feature roadmap. Byte-level details belong in [PROTOCOL.md](PROTOCOL.md). Per-feature implementation plans and ordering: [plans/](plans/README.md).
 
 **Source:** the Falchion device-UI package in the Armoury Crate Full Installation Package 1.4.4.3 (UI version 4.01.08, model numbers `6460` wired and `6462` dongle). The feature list comes from that package's capability and default-settings files. Everything here is written in our own words. No ASUS files or code are stored in this repo.
 
@@ -18,8 +18,8 @@ What Armoury Crate can configure on the ROG Falchion, and how much of each featu
 |---|---|---|---|
 | Device identity | VID `0x0B05`, PID `0x193C` wired / `0x193E` dongle | [Known](PROTOCOL.md#device-identification-confirmed-in-openrgb) | Yes |
 | Firmware version | Shown as "Keyboard version"; the 2.4 GHz model also shows the dongle version | ✓ [Known](PROTOCOL.md#replies) (`12 00`) | Yes (`falchion info`, GUI header) |
-| Onboard profiles | 5 profiles plus 1 editable default profile (ID 6) | ✓ [select](PROTOCOL.md#commands-1) `51 00 00 00 <n>` (1–6; 0 = query the active profile), read the active profile (`12 00` byte 10), ✓ [save](PROTOCOL.md#commands) `50 55` | Save: Yes. Read active profile: Yes. Select: No |
-| Profile hotkeys | Fn + A/S/D/F/G switches profile 1–5; the default profile is separate | Handled on the keyboard. The host can detect a switch by polling the active profile (`12 00` byte 10, or `51 00 00 00 00`). The [key-event log](PROTOCOL.md#commands-1) `43` never reports | No |
+| Onboard profiles | 5 profiles plus 1 editable default profile (ID 6) | ✓ [select](PROTOCOL.md#commands-1) `51 00 00 00 <n>` (1–6; 0 = query the active profile), read the active profile (`12 00` byte 10), ✓ [save](PROTOCOL.md#commands) `50 55` | Save: Yes. Read active profile: Yes. Select: Yes (`falchion profile select`, GUI buttons) |
+| Profile hotkeys | Fn + A/S/D/F/G switches profile 1–5; the default profile is separate | Handled on the keyboard. The host can detect a switch by polling the active profile (`12 00` byte 10, or `51 00 00 00 00`). The [key-event log](PROTOCOL.md#commands-1) `43` never reports | Yes (`falchion profile watch`; GUI polls every 2 s) |
 | Sync / host-driven lighting | Lighting follows ASUS Aura Sync | Partial: `41 <0\|1>` is accepted (other values → `FF AA`), but no visible effect was seen. Per-key colour works without it | No |
 | Wireless | ✓ Dongle supported; same protocol as wired (tested). The 2.4 GHz model adds an Aura Sync lighting mode (effect 241, brightness only) and a dongle firmware version | [Known](PROTOCOL.md#device-identification-confirmed-in-openrgb) | Yes |
 
@@ -27,7 +27,7 @@ What Armoury Crate can configure on the ROG Falchion, and how much of each featu
 
 Common controls: **brightness** 0/25/50/75/100% (✓ [known](PROTOCOL.md#set-effect-fields)), **speed** Slow/Normal/Fast (✓ raw byte, lower = faster; Armoury Crate's exact three values unknown).
 
-All ten effects and every control below are in the CLI (`falchion lighting`) and GUI. Per-key direct colour is not yet.
+All ten effects and every control below are in the CLI (`falchion lighting`) and GUI. Per-key direct colour is in the CLI (`falchion keys`) and the GUI painter.
 
 | # | Effect | Color options | Extra controls | Protocol |
 |---|---|---|---|---|
@@ -76,21 +76,21 @@ Armoury Crate's single-key remap command [`51 20 <src> <dst>`](PROTOCOL.md#comma
 
 ## Touch bar
 
-| Feature | Options | Protocol |
-|---|---|---|
-| Touch bar action | Default, zoom in/out, multimedia (volume, play/pause, previous, next, stop), keyboard function, macro, Windows shortcut, preset text, open website, disable | Unknown |
-| Touch bar display | The LED strip shows the battery gauge (blue on battery, green while charging), or a full strip; it flashes red at the low-battery threshold | ✓ [Known](PROTOCOL.md#commands-1) `51 0A` (1 = battery gauge, 0 = full strip). `51 0C` acknowledged but has no visible effect |
-| Lock | Fn + Tab locks the slider (on the keyboard itself) | N/A |
+| Feature | Options | Protocol | App |
+|---|---|---|---|
+| Touch bar action | Default, zoom in/out, multimedia (volume, play/pause, previous, next, stop), keyboard function, macro, Windows shortcut, preset text, open website, disable | Unknown | No |
+| Touch bar display | The LED strip shows the battery gauge (blue on battery, green while charging), or it mimics the keyboard lighting effect; it flashes red at the low-battery threshold | ✓ [Known](PROTOCOL.md#commands-1) `51 0A` (1 = battery gauge, 0 = follow lighting). `51 0C` acknowledged but has no visible effect | Yes (`falchion touchbar`, GUI). Mode cannot be read back |
+| Lock | Fn + Tab locks the slider (on the keyboard itself) | N/A | N/A |
 
 ## Power (wireless)
 
-| Feature | Options | Protocol |
-|---|---|---|
-| Sleep after idle | 1, 2, 3, 5 or 10 minutes, or Never (default: 3 minutes) | ✓ [Known](PROTOCOL.md#commands-1) `51 38`, read back in `12 01` |
-| Low-battery alert and power saving | Alert and enter power saving at 10/20/30/40/50% battery, or Never | ✓ [Known](PROTOCOL.md#commands-1) `51 3A`. Below the threshold the lighting turns off and the touch bar flashes red as a battery gauge |
-| Power saving / mode | Power saving on/off, plus what happens: "Turn off" (default) or "Decrease brightness" | ✓ [Known](PROTOCOL.md#commands-1) `51 39`: 0 off, 1 turn off, 2 dim |
-| Battery level / charging | Shown in Armoury Crate | ✓ [`12 01`](PROTOCOL.md#replies): battery %, level in tens, voltage (mV) and charging flag |
-| Dongle firmware / connection | 2.4 GHz model shows the dongle version | ✓ [Known](PROTOCOL.md#replies): through the dongle, `12 00` reports dongle and keyboard firmware separately |
+| Feature | Options | Protocol | App |
+|---|---|---|---|
+| Sleep after idle | 1, 2, 3, 5 or 10 minutes, or Never (default: 3 minutes) | ✓ [Known](PROTOCOL.md#commands-1) `51 38`, read back in `12 01` | Yes (`falchion power set --sleep`, GUI) |
+| Low-battery alert and power saving | Alert and enter power saving at 10/20/30/40/50% battery, or Never | ✓ [Known](PROTOCOL.md#commands-1) `51 3A`. Below the threshold the lighting turns off and the touch bar flashes red as a battery gauge | Yes (`--low-battery`, GUI) |
+| Power saving / mode | Power saving on/off, plus what happens: "Turn off" (default) or "Decrease brightness" | ✓ [Known](PROTOCOL.md#commands-1) `51 39`: 0 off, 1 turn off, 2 dim | Yes (`--saving`, GUI) |
+| Battery level / charging | Shown in Armoury Crate | ✓ [`12 01`](PROTOCOL.md#replies): battery %, level in tens, voltage (mV) and charging flag | Yes (`falchion power`, GUI label) |
+| Dongle firmware / connection | 2.4 GHz model shows the dongle version | ✓ [Known](PROTOCOL.md#replies): through the dongle, `12 00` reports dongle and keyboard firmware separately | Yes (`falchion info`) |
 
 Power settings apply to the whole device, not per profile.
 

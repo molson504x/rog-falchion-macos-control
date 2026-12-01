@@ -3,12 +3,17 @@
 //! `AppState` methods; device access goes through [`Worker`] only. Never call
 //! a provider from here.
 
+use std::time::Instant;
+
 use eframe::egui::{self, Color32, RichText, Ui};
-use falchion_core::{Brightness, DeviceProvider, Effect, Rgb, Speed, Thickness};
+use falchion_core::{
+    Brightness, DeviceProvider, Effect, LowBatteryThreshold, PowerSaving, Rgb, SleepTimeout, Speed,
+    Thickness, TouchBarDisplay, LAYOUT, PROFILE_COUNT,
+};
 
 use crate::state::{
     brightness_label, direction_glyph, speed_label, thickness_label, AppState, Status,
-    DIRECTION_PAD,
+    DIRECTION_PAD, POLL_INTERVAL,
 };
 use crate::worker::{Request, Worker};
 
@@ -30,10 +35,8 @@ impl FalchionApp {
         F: FnOnce() -> P + Send + 'static,
     {
         let worker = Worker::spawn(make_provider, move || ctx.request_repaint());
-        let mut app = Self {
-            state: AppState::default(),
-            worker,
-        };
+        let state = AppState::new();
+        let mut app = Self { state, worker };
         app.send(Request::Refresh);
         app
     }
@@ -64,6 +67,35 @@ impl FalchionApp {
             ui.colored_label(color, dot);
             ui.label(self.state.keyboard_summary());
         });
+    }
+
+    fn profile_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Profile");
+        let active = self.state.active_profile();
+        ui.horizontal(|ui| {
+            for n in 1..=PROFILE_COUNT {
+                let label = if n == PROFILE_COUNT {
+                    "Default".to_string()
+                } else {
+                    n.to_string()
+                };
+                let request = self.state.select_profile_request(n);
+                let enabled = request.is_some() || active == Some(n);
+                let button = egui::SelectableLabel::new(active == Some(n), label);
+                let response = ui.add_enabled(enabled, button);
+                let tip = "Switch to this onboard profile (unsaved changes are lost)";
+                if response.on_hover_text(tip).clicked() {
+                    if let Some(request) = request {
+                        self.send(request);
+                    }
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Fn + A/S/D/F/G on the keyboard also switch profile.")
+                .weak()
+                .small(),
+        );
     }
 
     fn effect_ui(&mut self, ui: &mut Ui) {
@@ -245,6 +277,176 @@ impl FalchionApp {
         }
     }
 
+    fn power_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Power");
+        ui.label(self.state.battery_summary());
+        if let Some(error) = &self.state.power_error {
+            ui.colored_label(Color32::from_rgb(220, 60, 60), error.as_str());
+        }
+        let mut draft = self.state.power_draft;
+        egui::Grid::new("power")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Sleep after");
+                egui::ComboBox::from_id_salt("power-sleep")
+                    .selected_text(draft.sleep.to_string())
+                    .show_ui(ui, |ui| {
+                        for option in SleepTimeout::ALL {
+                            ui.selectable_value(&mut draft.sleep, option, option.to_string());
+                        }
+                    });
+                ui.end_row();
+                ui.label("Low-battery alert");
+                egui::ComboBox::from_id_salt("power-low-battery")
+                    .selected_text(draft.low_battery.to_string())
+                    .show_ui(ui, |ui| {
+                        for option in LowBatteryThreshold::all() {
+                            let text = option.to_string();
+                            ui.selectable_value(&mut draft.low_battery, option, text);
+                        }
+                    });
+                ui.end_row();
+                ui.label("Lights when low");
+                egui::ComboBox::from_id_salt("power-saving")
+                    .selected_text(draft.saving.label())
+                    .show_ui(ui, |ui| {
+                        for option in PowerSaving::ALL {
+                            ui.selectable_value(&mut draft.saving, option, option.label());
+                        }
+                    });
+                ui.end_row();
+            });
+        self.state.set_power_sleep(draft.sleep);
+        self.state.set_power_low_battery(draft.low_battery);
+        self.state.set_power_saving(draft.saving);
+        let request = self.state.apply_power_request();
+        let apply = ui.add_enabled(request.is_some(), egui::Button::new("Apply power settings"));
+        let tip = "Sent to the keyboard at once; these settings are not per profile";
+        if apply.on_hover_text(tip).clicked() {
+            if let Some(request) = request {
+                self.send(request);
+            }
+        }
+    }
+
+    fn touch_bar_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Touch bar");
+        let idle = !self.state.busy && !self.state.devices.is_empty();
+        let mut chosen = None;
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal(|ui| {
+                for mode in TouchBarDisplay::ALL {
+                    let selected = self.state.touch_bar == mode;
+                    if ui.radio(selected, capitalized(mode.label())).clicked() {
+                        chosen = Some(mode);
+                    }
+                }
+            });
+        });
+        ui.weak("Last sent by this app; the keyboard cannot report it. Default: battery gauge.");
+        if let Some(request) = chosen.and_then(|m| self.state.set_touch_bar_request(m)) {
+            self.send(request);
+        }
+    }
+
+    fn keys_ui(&mut self, ui: &mut Ui) {
+        section(ui, "Per-key colors");
+        egui::CollapsingHeader::new("Paint individual keys")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Left-click a key to paint it, right-click to clear it. Keys without a \
+                         color go dark. The keyboard does not store these colors; the app \
+                         re-sends them when it finds the keyboard in this mode.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                self.key_tools_ui(ui);
+                self.keyboard_ui(ui);
+                self.key_files_ui(ui);
+            });
+    }
+
+    fn key_tools_ui(&mut self, ui: &mut Ui) {
+        let idle = !self.state.busy && !self.state.devices.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            let mut rgb = self.state.paint_color.to_bytes();
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                self.state.paint_color = Rgb::from(rgb);
+            }
+            if ui.button("Fill all").clicked() {
+                self.state.fill_keys();
+            }
+            if ui.button("Clear all").clicked() {
+                self.state.clear_keys();
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Apply colors"))
+                .clicked()
+            {
+                if let Some(request) = self.state.apply_keys_request() {
+                    self.send(request);
+                }
+            }
+            ui.checkbox(&mut self.state.keys_auto_apply, "Auto-apply");
+            if self.state.keys_dirty && !self.state.keys_auto_apply {
+                ui.label(RichText::new("not sent yet").weak());
+            }
+        });
+    }
+
+    fn keyboard_ui(&mut self, ui: &mut Ui) {
+        const UNIT: f32 = 36.0;
+        const HEIGHT: f32 = 32.0;
+        ui.add_space(4.0);
+        for row in LAYOUT {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                for slot in row.iter() {
+                    let Some(key) = slot.key else { continue };
+                    let color = self.state.key_map.get(key.id);
+                    let fill =
+                        color.map_or(Color32::from_gray(40), |c| Color32::from_rgb(c.r, c.g, c.b));
+                    let bright = color.is_some_and(|c| {
+                        u32::from(c.r) * 3 + u32::from(c.g) * 6 + u32::from(c.b) > 1280
+                    });
+                    let text_color = if bright {
+                        Color32::BLACK
+                    } else {
+                        Color32::WHITE
+                    };
+                    let label = RichText::new(key.name).small().color(text_color);
+                    let button = egui::Button::new(label).fill(fill);
+                    let size = egui::vec2(slot.width * UNIT - 2.0, HEIGHT);
+                    let response = ui.add_sized(size, button);
+                    if response.clicked() {
+                        self.state.paint_key(key.id);
+                    }
+                    if response.secondary_clicked() {
+                        self.state.erase_key(key.id);
+                    }
+                }
+            });
+        }
+    }
+
+    fn key_files_ui(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("File");
+            ui.text_edit_singleline(&mut self.state.keys_path);
+            if ui.button("Load").clicked() {
+                self.state.load_keys_file();
+            }
+            if ui.button("Save").clicked() {
+                self.state.save_keys_file();
+            }
+        });
+    }
+
     fn actions_ui(&mut self, ui: &mut Ui) {
         let idle = !self.state.busy && !self.state.devices.is_empty();
         ui.horizontal(|ui| {
@@ -321,14 +523,50 @@ impl eframe::App for FalchionApp {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                self.profile_ui(ui);
                 self.effect_ui(ui);
                 self.colors_ui(ui);
                 self.motion_ui(ui);
                 self.brightness_ui(ui);
+                self.power_ui(ui);
+                self.touch_bar_ui(ui);
+                self.keys_ui(ui);
             });
         });
         if let Some(request) = self.state.take_live_request() {
             self.send(request);
         }
+        if let Some(request) = self.state.take_power_request() {
+            self.send(request);
+        }
+        if let Some(request) = self.state.take_keys_request() {
+            self.send(request);
+        }
+        // Quiet background poll: notices Fn+A/S/D/F/G profile switches.
+        if let Some(request) = self.state.poll_request(Instant::now()) {
+            self.worker.send(request);
+        }
+        ctx.request_repaint_after(POLL_INTERVAL);
+    }
+}
+
+/// Upper-cases the first letter, e.g. "battery gauge" -> "Battery gauge".
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capitalized;
+
+    #[test]
+    fn capitalized_upper_cases_the_first_letter() {
+        assert_eq!(capitalized("battery gauge"), "Battery gauge");
+        assert_eq!(capitalized("Full"), "Full");
+        assert_eq!(capitalized(""), "");
     }
 }

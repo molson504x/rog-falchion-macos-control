@@ -34,7 +34,7 @@ OpenRGB opens the device by matching both the interface number and the usage pag
 | Layout ✓ | `12 12` | Two bytes, `data[4]` and `data[5]` (test keyboard, ANSI: `01 11`). OpenRGB computes `data[3]*100 + data[4]`; which bytes mean ANSI or ISO needs an ISO keyboard to confirm (\*) |
 | Set effect ✓ | `51 2C <mode> 00 <speed> <brightness> <color_mode> <direction> 02 <colors…>` | ack (echo). Layout [verified](#hardware-test-results) |
 | Save to onboard profile ✓ | `50 55` | ack (echo; OpenRGB waits 60 ms) |
-| Direct per-key color ✓ | `C0 81 <n≤15> 00` then n × `<led_id> R G B` | Reply **`C0 82 <n>`** (not an echo). **Send `51 2C 0F …` (effect 15, direct) first**, or nothing shows. Each packet is drawn as soon as it arrives; no sync (`41 01`) or `51 90` needed. Works wired and wireless. **Per-key colours are not stored**: after `50 55` and a power cycle the keyboard is still in direct mode but every key is dark, so the host must re-send them. (Effect colours *are* stored; this is specific to direct mode) |
+| Direct per-key color ✓ | `C0 81 <n≤15> 00` then n × `<led_id> R G B` | Reply **`C0 82 <n>`** (not an echo). **Send `51 2C 0F …` (effect 15, direct) first**, or nothing shows. Each packet is drawn as soon as it arrives; no sync (`41 01`) or `51 90` needed. Works wired and wireless. **Entering direct mode does not blank the keys**: the keyboard keeps the previous per-key frame, or the frozen last frame of an animated effect, so a host that wants a clean state must send all 68 keys (black for dark ones), as the app does. **Per-key colours are not stored**: after `50 55` and a power cycle the keyboard is still in direct mode but every key is dark, so the host must re-send them. (Effect colours *are* stored; this is specific to direct mode) |
 
 (\*) Offsets are counted from the first byte of the reply, which echoes the command byte (see [Replies](#replies)). hidapi strips report ID 0 on read, so `hid_read` returns these offsets directly (confirmed on macOS).
 
@@ -110,7 +110,7 @@ Command families: `12` = read info, `50` = profile storage, `51` = set, `52` = g
 | Choose macro slot | `51 18 02 00 <n>` | Selects macro slot `n` before uploading. Special forms: `51 18 01` (index "1"), `51 18 03` (index "0"), `51 18 04` (index "-1") *(?: meanings)* |
 | Upload macro | `53 <key> <count> <more> <events…>` | See [Macros](#macros) |
 | Touch bar level | `51 0C <lo> <hi> <b>` | Acknowledged, but **no visible effect** for any value tried (`<b>` 0–5, level `32`), wired or wireless; once the strip blanked briefly. Purpose unknown |
-| Touch bar display ✓ | `51 0A 00 00 <v>` | What the touch bar's LED strip shows. **1** = battery gauge (blue, filled to the charge level; the default). **0** = full strip in red *(?: the lighting colour)* |
+| Touch bar display ✓ | `51 0A 00 00 <v>` | What the touch bar's LED strip shows. **1** = battery gauge (blue, filled to the charge level; the default). **0** = the strip mimics the keyboard's current lighting effect (colours and motion), as confirmed on hardware (an earlier "full red strip" reading came from a solid-red lighting effect) |
 | *(unused)* | `51 37 00 00 <v>` | XML `blinking_lights`. **Not supported by this firmware**: rejected (`FF AA`) wired and wireless, for every value and byte position tried |
 | Sleep timer ✓ | `51 38 00 00 <v>` | XML `idle_mode`. Option IDs 0–4 = 1, 2, 3, 5, 10 min; 255 = never (option 0 measured: lights off after about 58 s on battery). Read back in `12 01` `data[6]` |
 | Power saving ✓ | `51 39 00 00 <v>` | XML `power_saving`. **0** = off, **1** = on, lights **turn off** below the threshold, **2** = on, lights **dim**. This is Armoury Crate's "power saving mode" choice. Read back in `12 01` `data[7]` |
@@ -211,7 +211,7 @@ Tested 2026-11-20 on a ROG Falchion (firmware 13.61.31, ANSI) from macOS, wired 
 | Wave direction | `51 2C 04 …` with `data[7]` = 0–8 | See the [direction](#set-effect-fields) row |
 | Thickness | wave with `data[8]` = 0, 1, 2 | Bands about 1–2 keys, medium, about 4–5 keys |
 | Starry Night | `data[8]` 0 vs 2; colour in slot 4; colour mode `10` | Fewer stars at 0; slot 4 ignored; two colours work |
-| Touch bar display | `51 0A 00 00 00`, then `01` | Full red strip, then back to the blue battery gauge |
+| Touch bar display | `51 0A 00 00 00`, then `01` | Strip follows the lighting effect, then back to the blue battery gauge |
 | Per-key / key log (dongle) | `C0 81 …`, `43 01` | No visible change; no key reports |
 | LED map | Grid rows lit one at a time, then every `column × 8 + row` ID, then every other ID | OpenRGB grid lit scattered keys; the formula lit every key, other IDs lit nothing. Enter = 106, Backspace = 104, Insert = 112, ID 98 = no key |
 | Remaining effects | Colour cycle (2), Reactive (3), Ripple (5), Quicksand (7), Current (8), Rain drop (9), each with single / two-colour / random as applicable | All work as named. Reactive and Ripple respond to key presses; Ripple spreads radially from the key; Quicksand fills radially, one colour per row; Rain drop runs down each column |

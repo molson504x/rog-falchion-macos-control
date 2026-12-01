@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use crate::device::{DeviceInfo, KNOWN_DEVICES};
 use crate::error::{Error, Result};
-use crate::protocol::{RawReport, Report};
+use crate::protocol::{RawReport, Report, REPORT_LEN};
 use crate::transport::{DeviceProvider, Transport};
 
 #[derive(Debug, Default)]
@@ -82,7 +82,13 @@ impl Transport for MockTransport {
         }
         state.written.push(*report);
         if state.echo {
-            state.responses.push_back(Ok(*report));
+            let mut reply = *report;
+            if report[..2] == [0xC0, 0x81] {
+                // Direct colours are answered `C0 82 <count>`, not echoed.
+                reply = [0; REPORT_LEN];
+                reply[..3].copy_from_slice(&[0xC0, 0x82, report[2]]);
+            }
+            state.responses.push_back(Ok(reply));
         }
         Ok(())
     }
@@ -161,6 +167,19 @@ mod tests {
         assert_eq!(mock.read(0).map(|r| r[0]), Ok(0x12));
         assert_eq!(mock.read(0), Err(Error::Transport("x".into())));
         assert_eq!(mock.read(0), Err(Error::Timeout));
+    }
+
+    #[test]
+    fn echoing_mock_answers_direct_colors_with_c0_82() {
+        use crate::color::Rgb;
+        use crate::keymap::KEYS;
+        let mut mock = MockTransport::echoing();
+        let raw = Report::direct_colors(&[(KEYS[0].id, Rgb::RED)])
+            .unwrap()
+            .encode();
+        mock.write(&raw).unwrap();
+        let reply = mock.read(0).unwrap();
+        assert_eq!(reply[..3], [0xC0, 0x82, 1]);
     }
 
     #[test]

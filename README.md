@@ -2,7 +2,7 @@
 
 An early-stage project to make it possible to configure the ASUS ROG Falchion keyboard from macOS. ASUS provides Armoury Crate for configuring the keyboard, but its download requirements currently list Windows 10 (version 1903 or later) or Windows 11, not macOS.
 
-**Project status:** scaffolded. A Rust CLI (`falchion`) and GUI (`falchion-gui`) build and are unit-tested. Most of the keyboard's HID protocol has now been documented from OpenRGB and from static analysis of Armoury Crate (see [docs/PROTOCOL.md](docs/PROTOCOL.md) and the [feature catalog](docs/FEATURES.md)), and the core commands (device info, battery, profiles, power settings, all lighting effects, per-key colour and saving to the keyboard) have been [confirmed on a real keyboard](docs/PROTOCOL.md#hardware-test-results), wired and wireless. `falchion info`, `falchion lighting` and the GUI's lighting controls (all ten effects with their colour, speed, direction, thickness, background and brightness options) now use the verified protocol. Profiles, power settings, per-key colour and key remapping are not in the app yet; `falchion raw` sends any verified bytes directly.
+**Project status:** early, usable. A Rust CLI (`falchion`) and GUI (`falchion-gui`) build and are unit-tested. Most of the keyboard's HID protocol has now been documented from OpenRGB and from static analysis of Armoury Crate (see [docs/PROTOCOL.md](docs/PROTOCOL.md) and the [feature catalog](docs/FEATURES.md)), and the core commands (device info, battery, profiles, power settings, all lighting effects, per-key colour and saving to the keyboard) have been [confirmed on a real keyboard](docs/PROTOCOL.md#hardware-test-results), wired and wireless. `falchion info`, `falchion lighting` and the GUI's lighting controls (all ten effects with their colour, speed, direction, thickness, background and brightness options) now use the verified protocol. Selecting profiles (`falchion profile`, GUI buttons, hotkey detection by polling) and the wireless power settings (`falchion power`, GUI Power section: sleep timeout, low-battery alert, power-saving mode, battery level) and the touch bar display mode (`falchion touchbar`, GUI Touch bar section: battery gauge or follow lighting) are also in. Per-key colour (`falchion keys`, GUI painter) is also in. Key remapping, macros and touch bar actions are not in the app yet (blocked on protocol research, see [docs/plans/README.md](docs/plans/README.md)); `falchion raw` sends any verified bytes directly.
 
 ## About
 
@@ -24,9 +24,9 @@ For ASUS's Windows software, see the [ROG Falchion support and downloads page](h
 
 See [USER-GUIDE.md](USER-GUIDE.md) for usage (`falchion list`, `falchion lighting --effect wave --direction left`, or the GUI).
 
-The project is intended to explore configuration options such as:
+Implemented: lighting and per-key colours, profile select, power settings, touch bar display mode. Planned or blocked features are tracked in [docs/plans/README.md](docs/plans/README.md). The project is intended to explore configuration options such as:
 
-- Customizing keyboard lighting and RGB effects.
+- Customizing keyboard lighting and RGB effects, including per-key colours (`falchion keys`).
 - Recording, assigning, and clearing macros.
 - Remapping keys and managing keyboard profiles.
 - Configuring the side touch panel.
@@ -70,7 +70,7 @@ Each case changes the lighting, asks you to confirm what you see (`y`/`n`), then
 | `src/falchion-hid` | hidapi transport and device discovery |
 | `src/falchion-cli` | `falchion` command-line tool |
 | `src/falchion-gui` | `falchion-gui` desktop app (egui) |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [feature catalog](docs/FEATURES.md), [protocol notes](docs/PROTOCOL.md), [development guide](docs/DEVELOPMENT.md) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [feature catalog](docs/FEATURES.md), [protocol notes](docs/PROTOCOL.md), [development guide](docs/DEVELOPMENT.md), [feature plans](docs/plans/README.md) |
 | `.github/workflows` | CI (lint, test matrix, coverage gate) and tagged releases |
 | `dist/` | Packaged release binaries (git-ignored) |
 
